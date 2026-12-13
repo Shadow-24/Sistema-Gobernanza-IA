@@ -78,7 +78,10 @@ async function main() {
   const apiPort = Number(process.env.API_PORT || (await getAvailablePort(DEFAULT_API_PORT)));
   const webPort = Number(process.env.WEB_PORT || (await getAvailablePort(DEFAULT_WEB_PORT)));
 
-  const api = spawn('python', ['-m', 'uvicorn', 'api.main:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
+  // En Windows `python` suele ser el atajo de la Microsoft Store; el lanzador `py` es fiable.
+  // PYTHON permite forzar otro intérprete (por ejemplo, el de un entorno virtual).
+  const pythonCommand = process.env.PYTHON || (process.platform === 'win32' ? 'py' : 'python');
+  const api = spawn(pythonCommand, ['-m', 'uvicorn', 'api.main:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
     stdio: 'inherit',
     env: { ...process.env, API_PORT: String(apiPort) },
   });

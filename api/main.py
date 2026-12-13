@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
+import math
 import os
+import re
 import threading
 import time
 import unicodedata
@@ -1030,36 +1032,177 @@ def preview_source_file(
         raise HTTPException(status_code=503, detail="No se pudo consultar la vista previa de la fuente.") from error
 
 
+def _env_positive_int(name: str, default: int, max_value: int | None = None) -> int:
+    """Entero positivo desde el entorno; inválido/<=0 -> default; por encima de `max_value` se acota al techo."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    if value <= 0:
+        return default
+    return min(value, max_value) if max_value is not None else value
+
+
+# Bloqueo por usuario con retraso progresivo (no se limita por IP: access_events no la guarda).
+# Tras LOGIN_MAX_FAILED_ATTEMPTS fallos dentro de la ventana, cada intento posterior que falle
+# alarga la espera: BASE * 2^(fallos - N), con tope LOGIN_LOCKOUT_MAX_SECONDS. Los intentos
+# rechazados con 429 NO se registran (no prolongan la espera); el login correcto borra los fallos.
+#
+# Coherencia ventana/tope: la espera se calcula con los fallos que quedan DENTRO de la ventana, así
+# que la ventana debe ser >= tope (se fuerza al cargar). Aun así, con los valores por defecto
+# (N=5, base=30 s, ventana=tope=900 s) la espera máxima efectiva es ~480 s y no 900 s: para
+# pasar de 480 s hacen falta 9 fallos dentro de 900 s, pero reintentando justo al vencer cada
+# espera (30+60+120+240+480 = 930 s) el fallo más antiguo ya salió de la ventana. Con los valores por defecto el tope de 900 s
+# no se alcanza en la práctica; para una espera máxima real de X s, sube base/umbral en consecuencia.
+LOGIN_PURGE_BATCH = 200
+LOGIN_PURGE_INTERVAL_SECONDS = 30  # como mucho una purga cada 30 s por proceso
+LOGIN_LOCK_CLASSID = 0x4C4F4749  # espacio propio del lock por usuario; el lock fijo 684257139 usa la forma de 1 argumento
+LOGIN_LOCK_BUSY_RETRY_AFTER = 1
+LOGIN_INVALID_USERNAME_KEY = "*invalid*"  # no coincide con la regex de usuarios válidos
+LOGIN_LEGACY_LOOKUP_MAX_LENGTH = 128
+LOGIN_FAILED_DETAIL = "Usuario o contraseña incorrectos."
+
+
+def _load_login_settings() -> tuple[int, int, int, int]:
+    """(max_fallos, ventana_s, tope_s, base_s) desde el entorno, coherentes entre sí (ventana >= tope, base <= tope)."""
+    max_attempts = _env_positive_int("LOGIN_MAX_FAILED_ATTEMPTS", 5, max_value=100)
+    max_seconds = _env_positive_int("LOGIN_LOCKOUT_MAX_SECONDS", 900, max_value=86400)
+    window = max(_env_positive_int("LOGIN_LOCKOUT_WINDOW_SECONDS", 15 * 60, max_value=86400), max_seconds)
+    base = min(_env_positive_int("LOGIN_LOCKOUT_BASE_SECONDS", 30, max_value=3600), max_seconds)
+    return max_attempts, window, max_seconds, base
+
+
+(
+    LOGIN_MAX_FAILED_ATTEMPTS,
+    LOGIN_LOCKOUT_WINDOW_SECONDS,
+    LOGIN_LOCKOUT_MAX_SECONDS,
+    LOGIN_LOCKOUT_BASE_SECONDS,
+) = _load_login_settings()
+_login_last_purge = 0.0
+
+
+def _login_attempt_key(username: str) -> str:
+    """Clave bajo la que se cuentan/guardan los fallos; '*invalid*' si el texto no es un usuario válido."""
+    return username if database.USERNAME_RE.fullmatch(username) else LOGIN_INVALID_USERNAME_KEY
+
+
+def _login_lockout_seconds(failures: int) -> int:
+    """Espera total exigida tras `failures` fallos recientes (0 si aún no se alcanza el umbral)."""
+    if failures < LOGIN_MAX_FAILED_ATTEMPTS:
+        return 0
+    exponent = min(failures - LOGIN_MAX_FAILED_ATTEMPTS, 20)
+    return min(LOGIN_LOCKOUT_BASE_SECONDS * (2 ** exponent), LOGIN_LOCKOUT_MAX_SECONDS)
+
+
+def _login_retry_after(conn: Any, key: str) -> int | None:
+    """Segundos que faltan para poder reintentar, o None si el login está permitido."""
+    row = conn.execute(
+        """
+        SELECT COUNT(*)::int AS failures,
+               COALESCE(EXTRACT(EPOCH FROM (clock_timestamp() - MAX(attempted_at))), 0)::float8 AS since_last
+        FROM login_attempts
+        WHERE username = %s AND attempted_at > clock_timestamp() - make_interval(secs => %s::float8)
+        """,
+        (key, LOGIN_LOCKOUT_WINDOW_SECONDS),
+    ).fetchone()
+    remaining = _login_lockout_seconds(row["failures"]) - row["since_last"]
+    return max(1, math.ceil(remaining)) if remaining > 0 else None
+
+
+def _purge_old_login_attempts() -> None:
+    """Purga por lotes en una transacción propia y corta, fuera del lock y del PBKDF2.
+
+    Mejor esfuerzo: un fallo aquí no debe impedir el login. SKIP LOCKED evita esperar a (o
+    bloquear) filas que otra transacción esté tocando; `now()` permite usar el índice por fecha.
+    """
+    global _login_last_purge
+    current = time.monotonic()
+    if current - _login_last_purge < LOGIN_PURGE_INTERVAL_SECONDS:
+        return
+    _login_last_purge = current
+    try:
+        with database.connection() as conn:
+            conn.execute(
+                """
+                DELETE FROM login_attempts WHERE id IN (
+                    SELECT id FROM login_attempts
+                    WHERE attempted_at < now() - make_interval(secs => %s::float8)
+                    LIMIT %s FOR UPDATE SKIP LOCKED
+                )
+                """,
+                (LOGIN_LOCKOUT_WINDOW_SECONDS, LOGIN_PURGE_BATCH),
+            )
+    except Exception:
+        logger.warning("No se pudo purgar login_attempts.", exc_info=True)
+
+
 @app.post("/api/auth/login")
 def login(credentials: LoginRequest) -> dict[str, Any]:
     username = credentials.username.strip().lower()
+    if not username:
+        database.verify_password_dummy(credentials.password)
+        raise HTTPException(status_code=401, detail=LOGIN_FAILED_DETAIL)
+    key = _login_attempt_key(username)
+    # Solo se guarda/registra texto de usuario que cumple la regex de altas; el resto, anónimo.
+    safe_username = username if key != LOGIN_INVALID_USERNAME_KEY else "desconocido"
+    # Usuarios que no cumplen la regex solo pueden existir por datos heredados. Se consulta la
+    # tabla (parametrizada) si son cortos, para no dejarlos fuera para siempre; sus fallos se
+    # cuentan en la clave compartida '*invalid*' y nunca se guarda su texto.
+    do_lookup = key != LOGIN_INVALID_USERNAME_KEY or len(username) <= LOGIN_LEGACY_LOOKUP_MAX_LENGTH
+    _purge_old_login_attempts()
     try:
         login_failed = False
         with database.connection() as conn:
-            account = conn.execute(
-                "SELECT * FROM managed_users WHERE username = %s",
-                (username,),
+            # Serializa comprobar+insertar por usuario: impide que N peticiones paralelas adivinen
+            # más de N contraseñas. El PBKDF2 corre DENTRO del lock, así que intentos simultáneos de
+            # la MISMA clave (y los de '*invalid*', que la comparten) se rechazan en vez de encolarse:
+            # try-lock no bloqueante -> 429 inmediato sin registrar. Otros usuarios usan otro lock.
+            # El lock (xact) se libera al terminar la transacción.
+            locked = conn.execute(
+                "SELECT pg_try_advisory_xact_lock(%s, hashtext(%s::text)) AS locked",
+                (LOGIN_LOCK_CLASSID, "login:" + key),
             ).fetchone()
-            if not account or not account["active"] or not database.verify_password(credentials.password, account["password_hash"]):
+            if not locked["locked"]:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Demasiados intentos simultáneos. Inténtalo de nuevo en un momento.",
+                    headers={"Retry-After": str(LOGIN_LOCK_BUSY_RETRY_AFTER)},
+                )
+            retry_after = _login_retry_after(conn, key)
+            if retry_after is not None:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Demasiados intentos fallidos. Inténtalo de nuevo más tarde.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            account = None
+            if do_lookup:
+                account = conn.execute(
+                    "SELECT * FROM managed_users WHERE username = %s",
+                    (username,),
+                ).fetchone()
+            if not account or not account["active"]:
+                database.verify_password_dummy(credentials.password)
+                password_ok = False
+            else:
+                password_ok = database.verify_password(credentials.password, account["password_hash"])
+            if not password_ok:
+                conn.execute(
+                    "INSERT INTO login_attempts (username, attempted_at) VALUES (%s, clock_timestamp())",
+                    (key,),
+                )
                 conn.execute(
                     """
                     INSERT INTO access_events (username, role, action, resource, result)
                     VALUES (%s, %s, 'Inicio de sesión', 'Autenticación', 'Denegado')
                     """,
-                    (username or "desconocido", account["role"] if account else "No autenticado"),
+                    (safe_username, account["role"] if account else "No autenticado"),
                 )
                 login_failed = True
             else:
-                token = uuid.uuid4().hex + uuid.uuid4().hex
-                conn.execute("DELETE FROM auth_sessions WHERE expires_at <= now()")
-                conn.execute(
-                    "INSERT INTO auth_sessions (token_hash, username, expires_at) VALUES (%s, %s, %s)",
-                    (
-                        database.token_digest(token),
-                        username,
-                        datetime.now(timezone.utc) + database.SESSION_TTL,
-                    ),
-                )
+                if key != LOGIN_INVALID_USERNAME_KEY:  # la clave compartida no se vacía por un solo usuario
+                    conn.execute("DELETE FROM login_attempts WHERE username = %s", (key,))
+                token = database.create_session(username, conn)
                 conn.execute(
                     """
                     INSERT INTO access_events (username, role, action, resource, result)
@@ -1067,8 +1210,9 @@ def login(credentials: LoginRequest) -> dict[str, Any]:
                     """,
                     (username, account["role"]),
                 )
+        # El 401 se lanza FUERA del `with`: dentro, la excepción haría rollback y se perdería el fallo.
         if login_failed:
-            raise HTTPException(status_code=401, detail="Usuario o contraseña incorrectos.")
+            raise HTTPException(status_code=401, detail=LOGIN_FAILED_DETAIL)
         return {"token": token, "user": database.public_user(account)}
     except HTTPException:
         raise
@@ -1266,6 +1410,9 @@ def update_user(
                     raise HTTPException(status_code=409, detail="Debe permanecer al menos un supervisor activo.")
             if not row["active"] or (password_changed and username != current_user["username"]):
                 conn.execute("DELETE FROM auth_sessions WHERE username = %s", (username,))
+            if password_changed:
+                # Un reseteo por supervisor debe levantar también el bloqueo de login de esa cuenta.
+                conn.execute("DELETE FROM login_attempts WHERE username = %s", (row["username"],))
             conn.execute(
                 """
                 INSERT INTO access_events (username, role, action, resource, result)

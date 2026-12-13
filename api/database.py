@@ -163,6 +163,17 @@ def initialize_database(on_authentication_ready: Callable[[], None] | None = Non
             BEFORE UPDATE OR DELETE ON access_events
             FOR EACH ROW EXECUTE FUNCTION forbid_audit_log_mutation()
             """,
+            # Fallos de login para el bloqueo progresivo. A diferencia de access_events NO es
+            # append-only: se purga y se vacía tras un login exitoso.
+            """
+            CREATE TABLE IF NOT EXISTS login_attempts (
+                id BIGSERIAL PRIMARY KEY,
+                username TEXT NOT NULL,
+                attempted_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS login_attempts_username_attempted_at_idx ON login_attempts(username, attempted_at DESC)",
+            "CREATE INDEX IF NOT EXISTS login_attempts_attempted_at_idx ON login_attempts(attempted_at)",
             """
             CREATE TABLE IF NOT EXISTS source_files (
                 file_name TEXT PRIMARY KEY,
@@ -2493,6 +2504,19 @@ def verify_password(password: str, encoded: str) -> bool:
         return False
 
 
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(16))
+
+
+def verify_password_dummy(password: str) -> None:
+    """Gasta el mismo coste PBKDF2 que una verificación real (usuario inexistente o inactivo)."""
+    verify_password(password, _DUMMY_PASSWORD_HASH)
+
+
+# Única definición de usuario válido: la usan el alta (login) y el seed del supervisor.
+USERNAME_PATTERN = r"[a-zA-Z0-9_.-]{1,64}"
+USERNAME_RE = re.compile(USERNAME_PATTERN)
+
+
 def seed_initial_supervisor() -> None:
     username = os.environ.get("SEED_ADMIN_USERNAME", "").strip().lower()
     password = os.environ.get("SEED_ADMIN_PASSWORD", "")
@@ -2505,6 +2529,11 @@ def seed_initial_supervisor() -> None:
         raise ValueError("Configura SEED_ADMIN_USERNAME y SEED_ADMIN_PASSWORD para crear el supervisor inicial.")
     if not username or len(username) < 3 or len(password) < 12:
         raise ValueError("SEED_ADMIN_USERNAME y una contraseña SEED_ADMIN_PASSWORD de al menos 12 caracteres son obligatorios.")
+    if not USERNAME_RE.fullmatch(username):
+        raise ValueError(
+            "SEED_ADMIN_USERNAME solo admite letras, números, '_', '.' y '-' (máximo 64 caracteres); "
+            "de lo contrario el supervisor no podría iniciar sesión."
+        )
     if not display_name:
         raise ValueError("SEED_ADMIN_NAME no puede estar vacío.")
 
@@ -2541,15 +2570,36 @@ def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def create_session(username: str) -> str:
+def create_session(username: str, conn: Any | None = None) -> str:
+    """Crea una sesión. Si se pasa `conn`, usa esa conexión/transacción (sin abrir otra)."""
     token = secrets.token_urlsafe(32)
-    with connection() as conn:
-        conn.execute("DELETE FROM auth_sessions WHERE expires_at <= now()")
-        conn.execute(
+
+    def _insert(target: Any) -> None:
+        target.execute("DELETE FROM auth_sessions WHERE expires_at <= now()")
+        target.execute(
             "INSERT INTO auth_sessions (token_hash, username, expires_at) VALUES (%s, %s, %s)",
             (token_digest(token), username, datetime.now(timezone.utc) + SESSION_TTL),
         )
+
+    if conn is not None:
+        _insert(conn)
+    else:
+        with connection() as own_conn:
+            _insert(own_conn)
     return token
+
+
+def clear_login_attempts(username: str | None = None) -> int:
+    """Desbloqueo de emergencia (solo CLI): borra los fallos de login de un usuario, o todos si es None.
+
+    Devuelve el número de filas borradas. No toca access_events.
+    """
+    with connection() as conn:
+        if username is None:
+            cursor = conn.execute("DELETE FROM login_attempts")
+        else:
+            cursor = conn.execute("DELETE FROM login_attempts WHERE username = %s", (username.strip().lower(),))
+        return cursor.rowcount
 
 
 def lookup_session(token: str) -> dict[str, Any] | None:
