@@ -1,4 +1,5 @@
 import * as XLSX from "xlsx";
+import { apiFetch } from "../app/apiClient";
 
 export type HydrocarbonMonth = {
   year: number;
@@ -59,10 +60,14 @@ function monthFromDate(value: unknown): number {
   return 0;
 }
 
+// Los originales solo se sirven por la ruta autenticada de la API: /imports no se publica.
 async function fetchWorkbook(filename: string): Promise<XLSX.WorkBook> {
-  const response = await fetch(`/imports/${encodeURI(filename)}`);
-  if (!response.ok) {
-    throw new Error(`No se pudo cargar ${filename} (HTTP ${response.status}).`);
+  let response: Response;
+  try {
+    response = await apiFetch(`/api/source-files/${encodeURIComponent(filename)}`);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`No se pudo cargar ${filename}: ${reason}`);
   }
   return XLSX.read(await response.arrayBuffer(), { type: "array" });
 }

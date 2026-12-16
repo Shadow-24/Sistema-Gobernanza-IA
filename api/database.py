@@ -202,6 +202,15 @@ def initialize_database(on_authentication_ready: Callable[[], None] | None = Non
             )
             """,
             "ALTER TABLE generated_reports ADD COLUMN IF NOT EXISTS seq BIGSERIAL",
+            # Las altas anteriores asignaban seq = MAX(seq) + 1 sin avanzar la secuencia; se
+            # sincroniza para que el DEFAULT (atómico) no repita códigos RPT-xxx existentes.
+            """
+            SELECT setval(
+                pg_get_serial_sequence('generated_reports', 'seq'),
+                COALESCE((SELECT MAX(seq) FROM generated_reports), 0) + 1,
+                false
+            )
+            """,
             """
             CREATE TABLE IF NOT EXISTS risk_assessments (
                 id TEXT PRIMARY KEY,

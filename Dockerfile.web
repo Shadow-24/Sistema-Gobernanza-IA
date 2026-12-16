@@ -6,6 +6,8 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY index.html vite.config.ts postcss.config.mjs ./
 COPY src ./src
+# Fuentes estándar de PDF.js; el plugin de vite.config.ts las copia a dist/pdfjs.
+COPY public/pdfjs ./public/pdfjs
 RUN npm run build
 
 FROM caddy:2.10-alpine

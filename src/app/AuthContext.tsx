@@ -24,6 +24,17 @@ export type AccessEvent = {
   result: "Permitido" | "Denegado";
 };
 
+// Únicas acciones que el navegador puede registrar; el resto las escribe el servidor.
+// Debe coincidir con CLIENT_ACCESS_ACTIONS en api/main.py (un test lo verifica).
+export const CLIENT_ACCESS_ACTIONS = [
+  "Acceso a módulo",
+  "Intento de generación de reporte",
+  "Intento de vista previa de reporte",
+  "Consulta de reporte",
+  "Descarga de reporte",
+] as const;
+export type ClientAccessAction = typeof CLIENT_ACCESS_ACTIONS[number];
+
 type AuthContextValue = {
   user: ManagedUser | null;
   isLoading: boolean;
@@ -34,7 +45,7 @@ type AuthContextValue = {
   logout: () => void;
   hasPermission: (module: string) => boolean;
   recordAccess: (
-    action: string,
+    action: ClientAccessAction,
     resource: string,
     result?: AccessEvent["result"],
     username?: string,
@@ -135,7 +146,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const hasPermission = useCallback((module: string) => user?.permissions.includes(module) ?? false, [user]);
 
   const recordAccess = useCallback((
-    action: string,
+    action: ClientAccessAction,
     resource: string,
     result: AccessEvent["result"] = "Permitido",
     _username?: string,

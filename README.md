@@ -260,4 +260,20 @@ Agrega como variables de entorno `DATABASE_URL` (la **Internal Database URL** de
 la instancia PostgreSQL de Render), `SEED_ADMIN_USERNAME`,
 `SEED_ADMIN_PASSWORD`, `SEED_ADMIN_NAME` y, opcionalmente, `EIA_API_KEY`.
 No copies una URL pública de PostgreSQL ni publiques sus credenciales.
+
+### Reportes generados y registro de accesos
+
+- Cada usuario solo lista y descarga los reportes de los tipos que su rol puede
+  generar y de cuyos módulos tiene permiso (la misma matriz de
+  `api/access_policy.py`). Los reportes del historial anterior con un tipo
+  desconocido solo los ve el Supervisor de Cumplimiento.
+- `MAX_REPORT_BYTES` (opcional, por defecto 50 MB) limita el tamaño de cada
+  reporte que el navegador sube a `POST /api/generated-reports`; si se supera,
+  la API responde HTTP 413 sin cargar el archivo completo en memoria.
+- `POST /api/access-events` solo acepta las acciones que registra la interfaz
+  (`CLIENT_ACCESS_ACTIONS` en `api/main.py`). Los eventos de inicio y cierre de
+  sesión, generación de reportes o consulta de fuentes los escribe el servidor.
+- Los archivos de `public/imports` no se publican como estáticos: la interfaz
+  los obtiene por `/api/source-files/{nombre}` con la sesión. Solo
+  `public/pdfjs` (fuentes de PDF.js) se copia al build.
   

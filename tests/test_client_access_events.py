@@ -1,0 +1,45 @@
+import re
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from pydantic import ValidationError
+
+from api import main as api_main
+
+AUTH_CONTEXT = Path(__file__).resolve().parents[1] / "src" / "app" / "AuthContext.tsx"
+SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+class ClientAccessEventTests(unittest.TestCase):
+    def test_server_only_actions_cannot_be_posted_by_the_client(self) -> None:
+        for action in ("Inicio de sesión", "Cierre de sesión", "Generación de reporte", "Cambio de contraseña"):
+            with self.assertRaises(ValidationError, msg=action):
+                api_main.AccessEventRequest(action=action, resource="Autenticación", result="Permitido")
+
+    def test_whitelisted_action_is_recorded_under_the_session_user(self) -> None:
+        request = api_main.AccessEventRequest(action="Acceso a módulo", resource="Reportes")
+        session_user = {"username": "ana", "role": "Analista de Datos"}
+        with patch.object(api_main, "_append_access_event") as append:
+            api_main.create_access_event(request, user=session_user)
+        append.assert_called_once_with(
+            username="ana", role="Analista de Datos", action="Acceso a módulo", resource="Reportes", result="Permitido",
+        )
+
+    @unittest.skipUnless(AUTH_CONTEXT.is_file(), "AuthContext.tsx no está disponible.")
+    def test_frontend_action_list_matches_the_backend(self) -> None:
+        source = AUTH_CONTEXT.read_text(encoding="utf-8")
+        block = source[source.index("CLIENT_ACCESS_ACTIONS = ["):source.index("] as const")]
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', block)), api_main.CLIENT_ACCESS_ACTIONS)
+
+    @unittest.skipUnless(SRC.is_dir(), "src no está disponible.")
+    def test_every_frontend_record_access_call_uses_a_whitelisted_action(self) -> None:
+        used = set()
+        for path in SRC.rglob("*.ts*"):
+            used.update(re.findall(r'recordAccess\(\s*"([^"]+)"', path.read_text(encoding="utf-8")))
+        self.assertTrue(used)
+        self.assertLessEqual(used, set(api_main.CLIENT_ACCESS_ACTIONS))
+
+
+if __name__ == "__main__":
+    unittest.main()

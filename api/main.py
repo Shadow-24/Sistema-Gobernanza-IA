@@ -19,6 +19,7 @@ from urllib.parse import quote
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, Field, ValidationError
 from psycopg.types.json import Jsonb
 
@@ -303,8 +304,22 @@ class UserUpdateRequest(BaseModel):
     password: str | None = Field(default=None, min_length=12, max_length=1024)
 
 
+# Acciones que el navegador puede registrar por sí mismo. Las demás (inicio/cierre de sesión,
+# generación de reportes, consultas de fuentes, cambios de perfil...) solo las escribe el servidor,
+# para que un usuario no pueda fabricar entradas que parezcan del sistema en el log de solo anexión.
+# Debe coincidir con CLIENT_ACCESS_ACTIONS en src/app/AuthContext.tsx (un test lo verifica).
+CLIENT_ACCESS_ACTIONS = (
+    "Acceso a módulo",
+    "Intento de generación de reporte",
+    "Intento de vista previa de reporte",
+    "Consulta de reporte",
+    "Descarga de reporte",
+)
+ClientAccessAction = Literal[CLIENT_ACCESS_ACTIONS]  # type: ignore[valid-type]
+
+
 class AccessEventRequest(BaseModel):
-    action: str = Field(min_length=1, max_length=200)
+    action: ClientAccessAction
     resource: str = Field(min_length=1, max_length=500)
     result: Literal["Permitido", "Denegado"] = "Permitido"
 
@@ -1995,10 +2010,10 @@ def update_ai_governance_control(
             control_id, request.status, evidence, user["username"]
         )
     except Exception as error:
-        logger.exception("No se pudo guardar la evaluaciÃ³n del control de gobernanza %s.", control_id)
-        raise HTTPException(status_code=503, detail="No se pudo guardar la evaluaciÃ³n del control.") from error
+        logger.exception("No se pudo guardar la evaluación del control de gobernanza %s.", control_id)
+        raise HTTPException(status_code=503, detail="No se pudo guardar la evaluación del control.") from error
     if not control:
-        raise HTTPException(status_code=404, detail="No se encontrÃ³ el control de gobernanza solicitado.")
+        raise HTTPException(status_code=404, detail="No se encontró el control de gobernanza solicitado.")
     return control
 
 
@@ -2517,13 +2532,42 @@ def get_road_impact_model(user: dict[str, Any] = Depends(get_current_user)) -> d
     return risk_model.model_status(IMPORTS_PATH)
 
 
+MAX_REPORT_BYTES = _env_positive_int("MAX_REPORT_BYTES", 50 * 1024 * 1024, max_value=500 * 1024 * 1024)
+
+
+async def _read_limited_body(request: Request, max_bytes: int) -> bytes:
+    """Lee el cuerpo en bloques y corta con 413 en cuanto supera `max_bytes` (sin cargarlo entero)."""
+    too_large = HTTPException(
+        status_code=413,
+        detail=f"El reporte supera el tamaño máximo de {max_bytes // (1024 * 1024)} MB.",
+    )
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > max_bytes:
+        raise too_large
+    chunks: list[bytes] = []
+    received = 0
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > max_bytes:
+            raise too_large
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.get("/api/generated-reports")
 def get_generated_reports(user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
     _require_permission(user, "reportes", "No tienes permiso para consultar reportes.")
+    allowed_types = access_policy.accessible_report_types(user)
+    include_unknown = access_policy.can_access_unknown_report_types(user)
     try:
         with database.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM generated_reports ORDER BY created_at DESC LIMIT 500"
+                """
+                SELECT * FROM generated_reports
+                WHERE report_type = ANY(%s) OR (%s AND NOT report_type = ANY(%s))
+                ORDER BY created_at DESC LIMIT 500
+                """,
+                (allowed_types, include_unknown, sorted(access_policy.KNOWN_REPORT_TYPES)),
             ).fetchall()
         return [_public_report(row) for row in rows]
     except Exception as error:
@@ -2543,8 +2587,7 @@ async def save_generated_report(
     if report_type not in access_policy.REPORT_TYPES_BY_ROLE.get(user["role"], []):
         raise HTTPException(status_code=403, detail="No tienes permiso para generar este tipo de reporte.")
     _require_permission(user, "reportes", "No tienes permiso para generar reportes.")
-    module_permission = access_policy.REPORT_PERMISSION_BY_TYPE.get(report_type)
-    if module_permission is None or not access_policy.has_permission(user, module_permission):
+    if not access_policy.can_access_report_type(user, report_type):
         raise HTTPException(status_code=403, detail="No tienes permiso sobre el módulo de este reporte.")
     try:
         section_list = json.loads(sections)
@@ -2558,7 +2601,7 @@ async def save_generated_report(
     extension = extensions.get(content_type)
     if extension is None:
         raise HTTPException(status_code=415, detail="Formato de reporte no compatible.")
-    body = await request.body()
+    body = await _read_limited_body(request, MAX_REPORT_BYTES)
     if not body:
         raise HTTPException(status_code=422, detail="El archivo de reporte está vacío.")
 
@@ -2571,9 +2614,8 @@ async def save_generated_report(
             row = conn.execute(
                 """
                 INSERT INTO generated_reports
-                    (id, file_name, name, report_type, period, username, role, sections, size_bytes, seq)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        (SELECT COALESCE(MAX(seq), 0) + 1 FROM generated_reports))
+                    (id, file_name, name, report_type, period, username, role, sections, size_bytes)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
@@ -2605,7 +2647,8 @@ def download_generated_report(
     try:
         with database.connection() as conn:
             report = conn.execute("SELECT * FROM generated_reports WHERE id = %s", (report_id,)).fetchone()
-        if not report:
+        # Mismo 404 que si no existiera: no se revela qué reportes de otros módulos hay.
+        if not report or not access_policy.can_access_report_type(user, report["report_type"]):
             raise HTTPException(status_code=404, detail="No se encontró el reporte solicitado.")
         file_path = database.REPORTS_PATH / report["file_name"]
         if not file_path.is_file():
@@ -2933,10 +2976,33 @@ def get_model_status(_: dict[str, Any] = Depends(get_current_user)) -> dict[str,
 
 # En Render, la misma API entrega el frontend ya compilado. En desarrollo local
 # Vite continúa sirviendo la interfaz y esta ruta no se monta.
+class SPAStaticFiles(StaticFiles):
+    """Sirve el build de React y devuelve index.html para las rutas del cliente (/riesgos, /reportes...).
+
+    No hay fallback para /api/* (una ruta inexistente debe seguir siendo un 404 JSON) ni para
+    rutas con extensión (un asset que falta no debe recibir HTML con código 200).
+    """
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as error:
+            normalized = path.strip("/")
+            if (
+                error.status_code != 404
+                or scope.get("method") not in {"GET", "HEAD"}
+                or normalized == "api"
+                or normalized.startswith("api/")
+                or Path(normalized).suffix
+            ):
+                raise
+            return await super().get_response("index.html", scope)
+
+
 frontend_dist = os.environ.get("FRONTEND_DIST", "").strip()
 if frontend_dist:
     frontend_path = Path(frontend_dist)
     if frontend_path.is_dir():
-        app.mount("/", StaticFiles(directory=frontend_path, html=True), name="frontend")
+        app.mount("/", SPAStaticFiles(directory=frontend_path, html=True), name="frontend")
     else:
-        logger.warning("FRONTEND_DIST no existe; la API se iniciarÃ¡ sin archivos estÃ¡ticos: %s", frontend_path)
+        logger.warning("FRONTEND_DIST no existe; la API se iniciará sin archivos estáticos: %s", frontend_path)
