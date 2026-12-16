@@ -2535,11 +2535,18 @@ def get_road_impact_model(user: dict[str, Any] = Depends(get_current_user)) -> d
 MAX_REPORT_BYTES = _env_positive_int("MAX_REPORT_BYTES", 50 * 1024 * 1024, max_value=500 * 1024 * 1024)
 
 
+def _format_size_limit(max_bytes: int) -> str:
+    """Límite legible: MB desde 1 MiB, KB por debajo (nunca "0 MB")."""
+    if max_bytes >= 1024 * 1024:
+        return f"{max_bytes / (1024 * 1024):g} MB"
+    return f"{max(1, max_bytes // 1024)} KB"
+
+
 async def _read_limited_body(request: Request, max_bytes: int) -> bytes:
     """Lee el cuerpo en bloques y corta con 413 en cuanto supera `max_bytes` (sin cargarlo entero)."""
     too_large = HTTPException(
         status_code=413,
-        detail=f"El reporte supera el tamaño máximo de {max_bytes // (1024 * 1024)} MB.",
+        detail=f"El reporte supera el tamaño máximo de {_format_size_limit(max_bytes)}.",
     )
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > max_bytes:

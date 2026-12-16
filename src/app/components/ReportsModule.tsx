@@ -10,6 +10,7 @@ import { canGenerateReportWithPermissions, canGenerateReportWithSections } from 
 import { UserStoryRefs } from "./UserStoryRefs";
 import { useAuth, type UserRole } from "../AuthContext";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
+import { ApiError } from "../apiClient";
 
 function Card({ children, className = "" }: { children: React.ReactNode; className?: string }) {
   return <div className={`bg-white rounded ${className}`} style={{ border: "1px solid var(--cs-e1dfdd)" }}>{children}</div>;
@@ -334,6 +335,10 @@ export function ReportsModule() {
         recordAccess("Intento de generación de reporte", `Reporte: ${configuration.reportType} · Período: ${formatPeriodLabel(configuration.startDate, configuration.endDate)}`, "Denegado", user.username, user.role);
         toast.error("Acceso no autorizado para este tipo de reporte.");
         setConfigurationReportType(null);
+        return;
+      }
+      if (error instanceof ApiError && error.status === 413) {
+        toast.error(error.message);
         return;
       }
       toast.error("Error al generar o guardar el reporte configurado");

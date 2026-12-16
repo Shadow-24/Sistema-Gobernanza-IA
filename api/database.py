@@ -202,15 +202,6 @@ def initialize_database(on_authentication_ready: Callable[[], None] | None = Non
             )
             """,
             "ALTER TABLE generated_reports ADD COLUMN IF NOT EXISTS seq BIGSERIAL",
-            # Las altas anteriores asignaban seq = MAX(seq) + 1 sin avanzar la secuencia; se
-            # sincroniza para que el DEFAULT (atómico) no repita códigos RPT-xxx existentes.
-            """
-            SELECT setval(
-                pg_get_serial_sequence('generated_reports', 'seq'),
-                COALESCE((SELECT MAX(seq) FROM generated_reports), 0) + 1,
-                false
-            )
-            """,
             """
             CREATE TABLE IF NOT EXISTS risk_assessments (
                 id TEXT PRIMARY KEY,
@@ -608,6 +599,31 @@ def initialize_database(on_authentication_ready: Callable[[], None] | None = Non
         time.perf_counter() - source_sync_started,
     )
     migrate_legacy_reports()
+    resync_report_sequence()
+
+
+def resync_report_sequence() -> None:
+    """Deja la secuencia de `generated_reports.seq` justo después del mayor código RPT-xxx.
+
+    Las altas anteriores asignaban seq = MAX(seq) + 1 sin avanzar la secuencia, y la migración
+    del historial consume un valor por cada fila omitida por ON CONFLICT. Se ejecuta DESPUÉS de
+    `migrate_legacy_reports` para que esos valores consumidos no dejen huecos.
+
+    El LOCK es imprescindible: bloquea las altas de otras réplicas mientras se lee MAX(seq) y se
+    fija la secuencia. Sin él, setval podría retroceder por debajo de un valor que otra
+    transacción ya tomó y aún no confirmó, y `seq` no tiene restricción UNIQUE que lo detecte.
+    """
+    with connection() as conn:
+        conn.execute("LOCK TABLE generated_reports IN SHARE ROW EXCLUSIVE MODE")
+        conn.execute(
+            """
+            SELECT setval(
+                pg_get_serial_sequence('generated_reports', 'seq'),
+                COALESCE((SELECT MAX(seq) FROM generated_reports), 0) + 1,
+                false
+            )
+            """
+        )
 
 
 def initialize_ai_governance_schema() -> None:

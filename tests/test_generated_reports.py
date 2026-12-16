@@ -155,9 +155,67 @@ class GeneratedReportEndpointTests(unittest.TestCase):
         self.assertNotIn("seq", insert_sql.split("VALUES")[0])
         self.assertEqual(result["codigo"], "RPT-007")
 
-    def test_schema_resyncs_the_report_sequence(self) -> None:
-        source = Path(database.__file__).read_text(encoding="utf-8")
-        self.assertIn("pg_get_serial_sequence('generated_reports', 'seq')", source)
+    def test_sequence_resync_locks_the_table_before_reading_max(self) -> None:
+        conn = MagicMock()
+        with patch.object(database, "connection", fake_connection(conn)):
+            database.resync_report_sequence()
+        statements = [c.args[0] for c in conn.execute.call_args_list]
+        self.assertEqual(len(statements), 2)
+        self.assertIn("LOCK TABLE generated_reports IN SHARE ROW EXCLUSIVE MODE", statements[0])
+        self.assertIn("pg_get_serial_sequence('generated_reports', 'seq')", statements[1])
+        self.assertIn("MAX(seq)", statements[1])
+
+    def test_sequence_resync_runs_after_the_legacy_migration(self) -> None:
+        # migrate_legacy_reports consume un valor de la secuencia por cada fila omitida por
+        # ON CONFLICT; resincronizar antes dejaría huecos en los códigos RPT-xxx a cada reinicio.
+        order: list[str] = []
+        with (
+            patch.object(database, "wait_for_connection"),
+            patch.object(database, "connection", fake_connection(MagicMock())),
+            patch.object(database, "seed_initial_supervisor"),
+            patch.object(database, "initialize_audit_workflow"),
+            patch.object(database, "initialize_ai_governance_schema"),
+            patch.object(database, "initialize_demand_model_schema"),
+            patch.object(database, "clear_ai_governance_risk_history_once"),
+            patch.object(database, "import_source_files", return_value=(set(), {})),
+            patch.object(database, "import_source_datasets"),
+            patch.object(database, "migrate_legacy_reports", side_effect=lambda: order.append("migrate")),
+            patch.object(database, "resync_report_sequence", side_effect=lambda: order.append("resync")),
+        ):
+            database.initialize_database()
+        self.assertEqual(order, ["migrate", "resync"])
+
+    def test_schema_statements_no_longer_set_the_sequence(self) -> None:
+        conn = MagicMock()
+        with (
+            patch.object(database, "wait_for_connection"),
+            patch.object(database, "connection", fake_connection(conn)),
+            patch.object(database, "seed_initial_supervisor"),
+            patch.object(database, "initialize_audit_workflow"),
+            patch.object(database, "initialize_ai_governance_schema"),
+            patch.object(database, "initialize_demand_model_schema"),
+            patch.object(database, "clear_ai_governance_risk_history_once"),
+            patch.object(database, "import_source_files", return_value=(set(), {})),
+            patch.object(database, "import_source_datasets"),
+            patch.object(database, "migrate_legacy_reports"),
+            patch.object(database, "resync_report_sequence"),
+        ):
+            database.initialize_database()
+        self.assertFalse(any("setval" in str(c.args[0]) for c in conn.execute.call_args_list))
+
+
+class ReportSizeLimitMessageTests(unittest.TestCase):
+    def test_limits_are_never_shown_as_zero(self) -> None:
+        self.assertEqual(api_main._format_size_limit(50 * 1024 * 1024), "50 MB")
+        self.assertEqual(api_main._format_size_limit(1536 * 1024), "1.5 MB")
+        self.assertEqual(api_main._format_size_limit(512 * 1024), "512 KB")
+        self.assertEqual(api_main._format_size_limit(100), "1 KB")
+
+    def test_413_detail_uses_the_readable_limit(self) -> None:
+        with self.assertRaises(HTTPException) as error:
+            asyncio.run(api_main._read_limited_body(make_request(b"x" * 20), 16))
+        self.assertNotIn("0 MB", error.exception.detail)
+        self.assertIn("1 KB", error.exception.detail)
 
 
 if __name__ == "__main__":
