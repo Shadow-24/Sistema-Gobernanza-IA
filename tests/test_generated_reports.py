@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -7,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 
 from api import access_policy as policy, database, main as api_main
 
@@ -121,21 +122,147 @@ class GeneratedReportEndpointTests(unittest.TestCase):
                 self.assertEqual(Path(allowed.path).name, "r.pdf")
 
     def test_oversized_report_is_rejected_while_streaming(self) -> None:
-        body = b"x" * 40
-        with patch.object(database, "connection") as connection:
-            with self.assertRaises(HTTPException) as error:
-                asyncio.run(api_main._read_limited_body(make_request(body, declared=0), 16))
-        self.assertEqual(error.exception.status_code, 413)
-        connection.assert_not_called()
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "x.part"
+            with patch.object(database, "connection") as connection:
+                with self.assertRaises(HTTPException) as error:
+                    asyncio.run(api_main._stream_body_to_file(make_request(b"x" * 40, declared=0), 16, target))
+            self.assertEqual(error.exception.status_code, 413)
+            connection.assert_not_called()
 
     def test_declared_length_over_the_limit_is_rejected_before_reading(self) -> None:
-        with self.assertRaises(HTTPException) as error:
-            asyncio.run(api_main._read_limited_body(make_request(b"", declared=10_000), 16))
-        self.assertEqual(error.exception.status_code, 413)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "x.part"
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(api_main._stream_body_to_file(make_request(b"", declared=10_000), 16, target))
+            self.assertEqual(error.exception.status_code, 413)
+            self.assertFalse(target.exists())
 
-    def test_body_within_the_limit_is_returned_whole(self) -> None:
+    def test_body_within_the_limit_is_streamed_to_the_file(self) -> None:
         body = b"0123456789abcdef"
-        self.assertEqual(asyncio.run(api_main._read_limited_body(make_request(body), 16)), body)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "x.part"
+            written = asyncio.run(api_main._stream_body_to_file(make_request(body), 16, target))
+            self.assertEqual(written, 16)
+            self.assertEqual(target.read_bytes(), body)
+
+    def _save(self, request: Request, folder: str, conn: MagicMock | None = None, report_type: str = "Dashboard Ejecutivo"):
+        with (
+            patch.object(database, "connection", fake_connection(conn or MagicMock())),
+            patch.object(database, "REPORTS_PATH", Path(folder)),
+        ):
+            return asyncio.run(api_main.save_generated_report(
+                request, name="Reporte", report_type=report_type, period="2026", sections="[]",
+                user=user(policy.GERENTE),
+            ))
+
+    def test_413_leaves_no_files_behind(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.object(api_main, "MAX_REPORT_BYTES", 16):
+            with self.assertRaises(HTTPException) as error:
+                self._save(make_request(b"x" * 40, declared=0), folder)
+            self.assertEqual(error.exception.status_code, 413)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_empty_body_is_422_and_leaves_no_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(HTTPException) as error:
+                self._save(make_request(b""), folder)
+            self.assertEqual(error.exception.status_code, 422)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_client_disconnect_is_400_and_leaves_no_files(self) -> None:
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        request = Request({"type": "http", "method": "POST", "path": "/x", "headers": [(b"content-type", b"application/pdf")]}, receive)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(HTTPException) as error:
+                self._save(request, folder)
+            self.assertEqual(error.exception.status_code, 400)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+        self.assertTrue(issubclass(ClientDisconnect, Exception))
+
+    def test_database_error_removes_the_stored_file(self) -> None:
+        conn = MagicMock()
+        conn.execute.side_effect = RuntimeError("db caída")
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(HTTPException) as error:
+                self._save(make_request(b"%PDF-1.7"), folder, conn)
+            self.assertEqual(error.exception.status_code, 503)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_successful_save_stores_the_real_size_and_no_part_file(self) -> None:
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = report_row("Dashboard Ejecutivo")
+        with tempfile.TemporaryDirectory() as folder:
+            self._save(make_request(b"%PDF-1.7"), folder, conn)
+            names = [p.name for p in Path(folder).iterdir()]
+            self.assertEqual(len(names), 1)
+            self.assertTrue(names[0].endswith(".pdf"))
+        params = conn.execute.call_args_list[0].args[1]
+        self.assertEqual(params[-1], 8)
+
+    def test_upload_cap_returns_429_without_queueing_and_releases_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.object(api_main, "MAX_CONCURRENT_REPORT_UPLOADS", 1):
+            with patch.object(api_main, "_active_report_uploads", 1):
+                with self.assertRaises(HTTPException) as error:
+                    self._save(make_request(b"%PDF-1.7"), folder)
+                self.assertEqual(error.exception.status_code, 429)
+                self.assertEqual(error.exception.headers["Retry-After"], "5")
+            # Tras un fallo el contador vuelve a 0 y la siguiente subida entra.
+            with self.assertRaises(HTTPException):
+                self._save(make_request(b""), folder)
+            self.assertEqual(api_main._active_report_uploads, 0)
+            conn = MagicMock()
+            conn.execute.return_value.fetchone.return_value = report_row("Dashboard Ejecutivo")
+            self._save(make_request(b"%PDF-1.7"), folder, conn)
+            self.assertEqual(api_main._active_report_uploads, 0)
+
+    def _download(self, owner_role: str, report_type: str, *, download: bool = False, append: MagicMock | None = None):
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = report_row(report_type)
+        append = append if append is not None else MagicMock()
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "r.pdf").write_bytes(b"pdf")
+            with (
+                patch.object(database, "connection", fake_connection(conn)),
+                patch.object(database, "REPORTS_PATH", Path(folder)),
+                patch.object(api_main, "_append_access_event", append),
+            ):
+                try:
+                    return api_main.download_generated_report("rep-1", download=download, user=user(owner_role)), append
+                except HTTPException as error:
+                    return error, append
+
+    def test_view_and_download_are_logged_by_the_server(self) -> None:
+        for download, action in ((False, "Consulta de reporte"), (True, "Descarga de reporte")):
+            _response, append = self._download(policy.SUPERVISOR, "Reporte de Auditoría", download=download)
+            append.assert_called_once_with(
+                username="u", role=policy.SUPERVISOR, action=action,
+                resource="Reporte de Auditoría · RPT-007", result="Permitido",
+            )
+
+    def test_denied_access_is_logged_and_still_404(self) -> None:
+        error, append = self._download(policy.GERENTE, "Reporte de Auditoría", download=True)
+        self.assertIsInstance(error, HTTPException)
+        self.assertEqual(error.status_code, 404)
+        append.assert_called_once_with(
+            username="u", role=policy.GERENTE, action="Descarga de reporte",
+            resource="Reporte de Auditoría · RPT-007", result="Denegado",
+        )
+
+    def test_event_write_failure_does_not_break_the_download(self) -> None:
+        response, append = self._download(
+            policy.SUPERVISOR, "Reporte de Auditoría", append=MagicMock(side_effect=RuntimeError("log caído")),
+        )
+        self.assertEqual(Path(response.path).name, "r.pdf")
+        append.assert_called_once()
+
+    def test_denied_event_failure_keeps_the_404(self) -> None:
+        error, _append = self._download(
+            policy.GERENTE, "Reporte de Auditoría", append=MagicMock(side_effect=RuntimeError("log caído")),
+        )
+        self.assertEqual(error.status_code, 404)
 
     def test_saving_a_report_lets_postgres_assign_the_sequence(self) -> None:
         conn = MagicMock()
@@ -157,19 +284,39 @@ class GeneratedReportEndpointTests(unittest.TestCase):
 
     def test_sequence_resync_locks_the_table_before_reading_max(self) -> None:
         conn = MagicMock()
-        with patch.object(database, "connection", fake_connection(conn)):
+        entries = []
+
+        @contextmanager
+        def counting_connection():
+            entries.append(1)
+            yield conn
+
+        with patch.object(database, "connection", counting_connection):
             database.resync_report_sequence()
+        self.assertEqual(len(entries), 1)
         statements = [c.args[0] for c in conn.execute.call_args_list]
-        self.assertEqual(len(statements), 2)
-        self.assertIn("LOCK TABLE generated_reports IN SHARE ROW EXCLUSIVE MODE", statements[0])
-        self.assertIn("pg_get_serial_sequence('generated_reports', 'seq')", statements[1])
-        self.assertIn("MAX(seq)", statements[1])
+        self.assertEqual(len(statements), 3)
+        self.assertIn("SET LOCAL lock_timeout = '5s'", statements[0])
+        self.assertIn("LOCK TABLE generated_reports IN SHARE ROW EXCLUSIVE MODE", statements[1])
+        self.assertIn("pg_get_serial_sequence('generated_reports', 'seq')", statements[2])
+        self.assertIn("MAX(seq)", statements[2])
+
+    def test_sequence_resync_failure_is_logged_and_not_fatal(self) -> None:
+        conn = MagicMock()
+        conn.execute.side_effect = RuntimeError("lock timeout")
+        with patch.object(database, "connection", fake_connection(conn)):
+            with self.assertLogs(database.logger, level=logging.WARNING) as logs:
+                database.resync_report_sequence()
+        self.assertTrue(logs.records[0].exc_info)
 
     def test_sequence_resync_runs_after_the_legacy_migration(self) -> None:
         # migrate_legacy_reports consume un valor de la secuencia por cada fila omitida por
         # ON CONFLICT; resincronizar antes dejaría huecos en los códigos RPT-xxx a cada reinicio.
         order: list[str] = []
+        reports_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(reports_dir.cleanup)
         with (
+            patch.object(database, "REPORTS_PATH", Path(reports_dir.name) / "reportes_generados"),
             patch.object(database, "wait_for_connection"),
             patch.object(database, "connection", fake_connection(MagicMock())),
             patch.object(database, "seed_initial_supervisor"),
@@ -187,7 +334,10 @@ class GeneratedReportEndpointTests(unittest.TestCase):
 
     def test_schema_statements_no_longer_set_the_sequence(self) -> None:
         conn = MagicMock()
+        reports_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(reports_dir.cleanup)
         with (
+            patch.object(database, "REPORTS_PATH", Path(reports_dir.name) / "reportes_generados"),
             patch.object(database, "wait_for_connection"),
             patch.object(database, "connection", fake_connection(conn)),
             patch.object(database, "seed_initial_supervisor"),
@@ -204,18 +354,252 @@ class GeneratedReportEndpointTests(unittest.TestCase):
         self.assertFalse(any("setval" in str(c.args[0]) for c in conn.execute.call_args_list))
 
 
+class ReportUploadRobustnessTests(unittest.TestCase):
+    """Limpieza de archivos y contador de subidas simultáneas en todas las rutas de salida."""
+
+    def setUp(self) -> None:
+        patcher = patch.object(api_main, "_active_report_uploads", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def _save(self, request: Request, conn: MagicMock | None = None):
+        with (
+            patch.object(database, "connection", fake_connection(conn or MagicMock())),
+            patch.object(database, "REPORTS_PATH", self.folder),
+        ):
+            return asyncio.run(api_main.save_generated_report(
+                request, name="Reporte", report_type="Dashboard Ejecutivo", period="2026",
+                sections="[]", user=user(policy.GERENTE),
+            ))
+
+    def _files(self) -> list[Path]:
+        return list(self.folder.iterdir())
+
+    def _ok_conn(self) -> MagicMock:
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = report_row("Dashboard Ejecutivo")
+        return conn
+
+    @staticmethod
+    def _cancelled_request(first_chunk: bytes = b"abcd") -> Request:
+        calls = {"n": 0}
+
+        async def receive():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"type": "http.request", "body": first_chunk, "more_body": True}
+            raise asyncio.CancelledError()
+
+        scope = {"type": "http", "method": "POST", "path": "/x", "headers": [(b"content-type", b"application/pdf")]}
+        return Request(scope, receive)
+
+    # --- defecto sospechado A ---
+    def test_cancellation_mid_stream_leaves_no_part_file(self) -> None:
+        # Regresión: CancelledError es BaseException; la limpieza en `finally` de
+        # _store_generated_report debe borrar igualmente el .part.
+        with self.assertRaises(asyncio.CancelledError):
+            self._save(self._cancelled_request())
+        self.assertEqual(self._files(), [])
+
+    def test_cancellation_mid_stream_releases_the_upload_slot(self) -> None:
+        with self.assertRaises(asyncio.CancelledError):
+            self._save(self._cancelled_request())
+        self.assertEqual(api_main._active_report_uploads, 0)
+
+    # --- contador ---
+    def test_counter_is_incremented_while_the_upload_is_in_flight(self) -> None:
+        seen: list[int] = []
+        original = api_main._stream_body_to_file
+
+        async def spy(*args, **kwargs):
+            seen.append(api_main._active_report_uploads)
+            return await original(*args, **kwargs)
+
+        with patch.object(api_main, "_stream_body_to_file", spy):
+            self._save(make_request(b"%PDF"), self._ok_conn())
+        self.assertEqual(seen, [1])
+        self.assertEqual(api_main._active_report_uploads, 0)
+
+    def test_counter_is_released_after_every_outcome(self) -> None:
+        failing_db = MagicMock()
+        failing_db.execute.side_effect = RuntimeError("db")
+        disconnect_scope = {"type": "http", "method": "POST", "path": "/x", "headers": [(b"content-type", b"application/pdf")]}
+
+        async def gone():
+            return {"type": "http.disconnect"}
+
+        cases = [
+            ("success", lambda: self._save(make_request(b"%PDF"), self._ok_conn()), None),
+            ("413", lambda: self._save(make_request(b"x" * 40, declared=0)), 413),
+            ("422", lambda: self._save(make_request(b"")), 422),
+            ("400", lambda: self._save(Request(disconnect_scope, gone)), 400),
+            ("503", lambda: self._save(make_request(b"%PDF"), failing_db), 503),
+        ]
+        with patch.object(api_main, "MAX_REPORT_BYTES", 16):
+            for label, run, status in cases:
+                with self.subTest(label):
+                    if status is None:
+                        run()
+                    else:
+                        with self.assertRaises(HTTPException) as error:
+                            run()
+                        self.assertEqual(error.exception.status_code, status)
+                    self.assertEqual(api_main._active_report_uploads, 0)
+                    if status:
+                        self.assertEqual(self._files(), [])
+                    else:
+                        self.assertEqual([p.name for p in self._files() if p.name.endswith(".part")], [])
+                        for leftover in self._files():
+                            leftover.unlink()
+
+    def test_429_does_not_increment_the_counter_nor_touch_disk_or_db(self) -> None:
+        conn = MagicMock()
+        with patch.object(api_main, "MAX_CONCURRENT_REPORT_UPLOADS", 2), patch.object(api_main, "_active_report_uploads", 2):
+            with self.assertRaises(HTTPException) as error:
+                self._save(make_request(b"%PDF"), conn)
+            self.assertEqual(error.exception.status_code, 429)
+            self.assertEqual(api_main._active_report_uploads, 2)
+        conn.execute.assert_not_called()
+        self.assertEqual(self._files(), [])
+
+    def test_unsupported_content_type_does_not_consume_a_slot(self) -> None:
+        with self.assertRaises(HTTPException) as error:
+            self._save(make_request(b"x", content_type="text/plain"))
+        self.assertEqual(error.exception.status_code, 415)
+        self.assertEqual(api_main._active_report_uploads, 0)
+
+    # --- 413 ---
+    def test_declared_length_over_limit_creates_no_file(self) -> None:
+        created: list[Path] = []
+        original = api_main.anyio.open_file
+
+        async def spy(path, *args, **kwargs):
+            created.append(Path(path))
+            return await original(path, *args, **kwargs)
+
+        with patch.object(api_main, "MAX_REPORT_BYTES", 16), patch.object(api_main.anyio, "open_file", spy):
+            with self.assertRaises(HTTPException) as error:
+                self._save(make_request(b"x" * 8, declared=17))
+        self.assertEqual(error.exception.status_code, 413)
+        self.assertEqual(created, [])
+        self.assertEqual(self._files(), [])
+
+    def test_streaming_over_limit_removes_the_partial_file(self) -> None:
+        with patch.object(api_main, "MAX_REPORT_BYTES", 16):
+            with self.assertRaises(HTTPException) as error:
+                self._save(make_request(b"x" * 20, declared=1))
+        self.assertEqual(error.exception.status_code, 413)
+        self.assertEqual(self._files(), [])
+
+    def test_body_exactly_at_the_limit_is_accepted(self) -> None:
+        conn = self._ok_conn()
+        with patch.object(api_main, "MAX_REPORT_BYTES", 16):
+            self._save(make_request(b"x" * 16), conn)
+        self.assertEqual(conn.execute.call_args_list[0].args[1][-1], 16)
+        self.assertEqual(len(self._files()), 1)
+
+    def test_one_byte_over_the_limit_is_rejected(self) -> None:
+        with patch.object(api_main, "MAX_REPORT_BYTES", 16):
+            with self.assertRaises(HTTPException) as error:
+                self._save(make_request(b"x" * 17, declared=16))
+        self.assertEqual(error.exception.status_code, 413)
+
+    # --- éxito ---
+    def test_success_stores_exact_bytes_under_the_inserted_file_name(self) -> None:
+        body = bytes(range(256)) * 3 + b"%PDF-end"
+        conn = self._ok_conn()
+        self._save(make_request(body), conn)
+        files = self._files()
+        self.assertEqual(len(files), 1)
+        self.assertFalse(files[0].name.endswith(".part"))
+        self.assertEqual(files[0].read_bytes(), body)
+        params = conn.execute.call_args_list[0].args[1]
+        self.assertEqual(params[1], files[0].name)
+        self.assertEqual(params[-1], len(body))
+
+    def test_db_error_after_rename_removes_the_final_file(self) -> None:
+        conn = MagicMock()
+        conn.execute.side_effect = RuntimeError("db")
+        with self.assertRaises(HTTPException):
+            self._save(make_request(b"%PDF"), conn)
+        self.assertEqual(self._files(), [])
+
+    def test_download_logs_nothing_for_a_missing_report(self) -> None:
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = None
+        append = MagicMock()
+        with (
+            patch.object(database, "connection", fake_connection(conn)),
+            patch.object(api_main, "_append_access_event", append),
+        ):
+            with self.assertRaises(HTTPException) as error:
+                api_main.download_generated_report("nope", user=user(policy.SUPERVISOR))
+        self.assertEqual(error.exception.status_code, 404)
+        append.assert_not_called()
+
+    def test_download_logs_nothing_when_the_file_is_missing_on_disk(self) -> None:
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = report_row("Reporte de Auditoría")
+        append = MagicMock()
+        with (
+            patch.object(database, "connection", fake_connection(conn)),
+            patch.object(database, "REPORTS_PATH", self.folder),
+            patch.object(api_main, "_append_access_event", append),
+        ):
+            with self.assertRaises(HTTPException) as error:
+                api_main.download_generated_report("rep-1", user=user(policy.SUPERVISOR))
+        self.assertEqual(error.exception.status_code, 404)
+        append.assert_not_called()
+
+    def test_download_inline_vs_attachment_disposition(self) -> None:
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = report_row("Reporte de Auditoría")
+        (self.folder / "r.pdf").write_bytes(b"pdf")
+        with (
+            patch.object(database, "connection", fake_connection(conn)),
+            patch.object(database, "REPORTS_PATH", self.folder),
+            patch.object(api_main, "_append_access_event", MagicMock()),
+        ):
+            inline = api_main.download_generated_report("rep-1", download=False, user=user(policy.SUPERVISOR))
+            attach = api_main.download_generated_report("rep-1", download=True, user=user(policy.SUPERVISOR))
+        self.assertTrue(inline.headers["content-disposition"].startswith("inline"))
+        self.assertTrue(attach.headers["content-disposition"].startswith("attachment"))
+
+    def test_resync_failure_on_connection_entry_is_also_swallowed(self) -> None:
+        @contextmanager
+        def broken():
+            raise RuntimeError("sin conexión")
+            yield  # pragma: no cover
+
+        with patch.object(database, "connection", broken):
+            with self.assertLogs(database.logger, level=logging.WARNING):
+                database.resync_report_sequence()
+
+    def test_resync_does_not_swallow_keyboard_interrupt(self) -> None:
+        conn = MagicMock()
+        conn.execute.side_effect = KeyboardInterrupt()
+        with patch.object(database, "connection", fake_connection(conn)):
+            with self.assertRaises(KeyboardInterrupt):
+                database.resync_report_sequence()
+
+
 class ReportSizeLimitMessageTests(unittest.TestCase):
-    def test_limits_are_never_shown_as_zero(self) -> None:
+    def test_limits_are_readable(self) -> None:
         self.assertEqual(api_main._format_size_limit(50 * 1024 * 1024), "50 MB")
-        self.assertEqual(api_main._format_size_limit(1536 * 1024), "1.5 MB")
+        self.assertEqual(api_main._format_size_limit(1536 * 1024), "1,5 MB")
+        self.assertEqual(api_main._format_size_limit(10_000_000), "9,5 MB")
         self.assertEqual(api_main._format_size_limit(512 * 1024), "512 KB")
-        self.assertEqual(api_main._format_size_limit(100), "1 KB")
+        self.assertEqual(api_main._format_size_limit(100), "100 bytes")
 
     def test_413_detail_uses_the_readable_limit(self) -> None:
-        with self.assertRaises(HTTPException) as error:
-            asyncio.run(api_main._read_limited_body(make_request(b"x" * 20), 16))
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(api_main._stream_body_to_file(make_request(b"x" * 200, declared=0), 100, Path(folder) / "x.part"))
         self.assertNotIn("0 MB", error.exception.detail)
-        self.assertIn("1 KB", error.exception.detail)
+        self.assertIn("100 bytes", error.exception.detail)
 
 
 if __name__ == "__main__":

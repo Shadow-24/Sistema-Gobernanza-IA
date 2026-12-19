@@ -30,8 +30,7 @@ export const CLIENT_ACCESS_ACTIONS = [
   "Acceso a módulo",
   "Intento de generación de reporte",
   "Intento de vista previa de reporte",
-  "Consulta de reporte",
-  "Descarga de reporte",
+  "Vista previa web de reporte",
 ] as const;
 export type ClientAccessAction = typeof CLIENT_ACCESS_ACTIONS[number];
 

@@ -360,7 +360,7 @@ export function ReportsModule() {
       setPreviewHtml(htmlContent);
       setPreviewPeriod(formatPeriodLabel(configuration.startDate, configuration.endDate));
       setPreviewReportType(configuration.reportType);
-      recordAccess("Consulta de reporte", `Vista previa web · ${configuration.reportType} · ${formatPeriodLabel(configuration.startDate, configuration.endDate)}`, "Permitido", user.username, user.role);
+      recordAccess("Vista previa web de reporte", `${configuration.reportType} · ${formatPeriodLabel(configuration.startDate, configuration.endDate)}`, "Permitido", user.username, user.role);
     } catch (error) {
       console.error("Error generating configured report preview:", error);
       toast.error("Error al generar la vista previa web");
@@ -378,7 +378,6 @@ export function ReportsModule() {
   };
 
   const handleHistoryDetails = async (report: GeneratedReport) => {
-    recordAccess("Consulta de reporte", report.nombre);
     try {
       const blob = await getGeneratedReportBlob(report);
       setHistoryPreview({ report, blob });
@@ -391,7 +390,6 @@ export function ReportsModule() {
   const handleHistoryDownload = async (report: GeneratedReport) => {
     try {
       await downloadGeneratedReport(report);
-      recordAccess("Descarga de reporte", report.nombre);
       toast.success("Descarga del reporte generado iniciada");
     } catch (error) {
       console.error("No se pudo descargar el reporte:", error);

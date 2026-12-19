@@ -26,7 +26,22 @@ const listFiles = (dir: string): string[] =>
 const servePublicAssets = (): Plugin => {
   const publicRoot = path.join(__dirname, "public");
   const middleware: Connect.NextHandleFunction = (req, res, next) => {
-    const url = decodeURIComponent((req.url ?? "").split("?")[0]);
+    let url: string;
+    try {
+      url = decodeURIComponent((req.url ?? "").split("?")[0]);
+    } catch {
+      res.statusCode = 400;
+      res.end();
+      return;
+    }
+    // `server.fs.deny` no cubre los archivos servidos desde la raíz del proyecto (p. ej.
+    // /public/imports/x.csv), así que se bloquean aquí, también por /@fs/ y con rutas normalizadas.
+    const normalized = path.posix.normalize(url.replace(/\\/g, "/")).toLowerCase();
+    if (normalized.includes("/public/imports/") || normalized.endsWith("/public/imports")) {
+      res.statusCode = 403;
+      res.end("Forbidden");
+      return;
+    }
     if (!url.startsWith(`/${PUBLIC_ASSET_DIR}/`) || url.includes("..")) return next();
     const file = path.join(publicRoot, url);
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return next();
@@ -54,6 +69,11 @@ export default defineConfig({
   server: {
     host: "127.0.0.1",
     proxy: apiProxy,
+    // `deny` reemplaza la lista por defecto de Vite, por eso se repiten sus entradas
+    // (.env, certificados, .git) y se añade public/imports, que solo se sirve por la API.
+    fs: {
+      deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/public/imports/**"],
+    },
   },
   preview: {
     host: "127.0.0.1",

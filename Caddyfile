@@ -6,6 +6,12 @@
 {$APP_DOMAIN} {
 	encode zstd gzip
 
+	# Debe ser >= MAX_REPORT_BYTES (50 MB por defecto). La API aplica el límite preciso;
+	# Caddy solo corta antes las subidas desproporcionadas.
+	request_body {
+		max_size 60MB
+	}
+
 	@api path /api/* /docs /openapi.json
 	reverse_proxy @api api:8000
 

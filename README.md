@@ -269,11 +269,20 @@ No copies una URL pública de PostgreSQL ni publiques sus credenciales.
   desconocido solo los ve el Supervisor de Cumplimiento.
 - `MAX_REPORT_BYTES` (opcional, por defecto 50 MB) limita el tamaño de cada
   reporte que el navegador sube a `POST /api/generated-reports`; si se supera,
-  la API responde HTTP 413 sin cargar el archivo completo en memoria.
+  la API responde HTTP 413. El cuerpo se escribe por bloques en un archivo
+  temporal (`.{id}.part`) que se borra en cualquier fallo, sin cargarlo entero
+  en memoria. `MAX_CONCURRENT_REPORT_UPLOADS` (por defecto 4) limita las subidas
+  simultáneas; al superarlo la API responde 429 con `Retry-After: 5`. Caddy
+  aplica además `request_body max_size 60MB`, que debe mantenerse por encima de
+  `MAX_REPORT_BYTES`. Las consultas y descargas de reportes las registra el
+  servidor (`Consulta de reporte`, `Descarga de reporte`, también las denegadas).
 - `POST /api/access-events` solo acepta las acciones que registra la interfaz
   (`CLIENT_ACCESS_ACTIONS` en `api/main.py`). Los eventos de inicio y cierre de
   sesión, generación de reportes o consulta de fuentes los escribe el servidor.
 - Los archivos de `public/imports` no se publican como estáticos: la interfaz
   los obtiene por `/api/source-files/{nombre}` con la sesión. Solo
-  `public/pdfjs` (fuentes de PDF.js) se copia al build.
+  `public/pdfjs` (fuentes de PDF.js) se copia al build. El servidor de desarrollo
+  de Vite también los bloquea (HTTP 403 en `/public/imports/...`, incluida la ruta
+  `/@fs/`) mediante `server.fs.deny` y una regla en el plugin `servePublicAssets`
+  de `vite.config.ts`.
   

@@ -612,17 +612,28 @@ def resync_report_sequence() -> None:
     El LOCK es imprescindible: bloquea las altas de otras réplicas mientras se lee MAX(seq) y se
     fija la secuencia. Sin él, setval podría retroceder por debajo de un valor que otra
     transacción ya tomó y aún no confirmó, y `seq` no tiene restricción UNIQUE que lo detecte.
+
+    No es fatal: LOCK y setval van en una sola transacción con `lock_timeout` de 5 s. Si no se
+    obtiene el bloqueo (o falla cualquier operación), se registra una advertencia y el arranque
+    continúa; la resincronización se reintentará en el siguiente inicio.
     """
-    with connection() as conn:
-        conn.execute("LOCK TABLE generated_reports IN SHARE ROW EXCLUSIVE MODE")
-        conn.execute(
-            """
-            SELECT setval(
-                pg_get_serial_sequence('generated_reports', 'seq'),
-                COALESCE((SELECT MAX(seq) FROM generated_reports), 0) + 1,
-                false
+    try:
+        with connection() as conn:
+            conn.execute("SET LOCAL lock_timeout = '5s'")
+            conn.execute("LOCK TABLE generated_reports IN SHARE ROW EXCLUSIVE MODE")
+            conn.execute(
+                """
+                SELECT setval(
+                    pg_get_serial_sequence('generated_reports', 'seq'),
+                    COALESCE((SELECT MAX(seq) FROM generated_reports), 0) + 1,
+                    false
+                )
+                """
             )
-            """
+    except Exception:
+        logger.warning(
+            "No se pudo resincronizar la secuencia de reportes; se reintentará en el próximo arranque.",
+            exc_info=True,
         )
 
 

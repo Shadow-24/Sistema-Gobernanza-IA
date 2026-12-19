@@ -26,6 +26,22 @@ class ClientAccessEventTests(unittest.TestCase):
             username="ana", role="Analista de Datos", action="Acceso a módulo", resource="Reportes", result="Permitido",
         )
 
+    def test_resource_with_control_characters_is_rejected(self) -> None:
+        for resource in ("a\nb", "a\tb", "a\x00b", "a\x7fb", "a\x85b", "a\rb"):
+            with self.assertRaises(ValidationError, msg=repr(resource)):
+                api_main.AccessEventRequest(action="Acceso a módulo", resource=resource)
+
+    def test_resource_is_stripped_and_keeps_the_dot_separator(self) -> None:
+        request = api_main.AccessEventRequest(action="Vista previa web de reporte", resource="  Dashboard · 2026  ")
+        self.assertEqual(request.resource, "Dashboard · 2026")
+        with self.assertRaises(ValidationError):
+            api_main.AccessEventRequest(action="Acceso a módulo", resource="   ")
+
+    def test_report_view_and_download_are_server_only_actions(self) -> None:
+        for action in ("Consulta de reporte", "Descarga de reporte"):
+            with self.assertRaises(ValidationError, msg=action):
+                api_main.AccessEventRequest(action=action, resource="Reporte")
+
     @unittest.skipUnless(AUTH_CONTEXT.is_file(), "AuthContext.tsx no está disponible.")
     def test_frontend_action_list_matches_the_backend(self) -> None:
         source = AUTH_CONTEXT.read_text(encoding="utf-8")

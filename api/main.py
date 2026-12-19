@@ -16,11 +16,13 @@ from contextlib import asynccontextmanager
 from typing import Any, Literal
 from urllib.parse import quote
 
+import anyio
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from pydantic import BaseModel, Field, ValidationError
+from starlette.requests import ClientDisconnect
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from psycopg.types.json import Jsonb
 
 from api import access_policy, database, demand_model, risk_model
@@ -312,16 +314,30 @@ CLIENT_ACCESS_ACTIONS = (
     "Acceso a módulo",
     "Intento de generación de reporte",
     "Intento de vista previa de reporte",
-    "Consulta de reporte",
-    "Descarga de reporte",
+    "Vista previa web de reporte",
 )
 ClientAccessAction = Literal[CLIENT_ACCESS_ACTIONS]  # type: ignore[valid-type]
+
+
+_CONTROL_CHARS = re.compile(r"[\u0000-\u001f\u007f-\u009f]")
 
 
 class AccessEventRequest(BaseModel):
     action: ClientAccessAction
     resource: str = Field(min_length=1, max_length=500)
     result: Literal["Permitido", "Denegado"] = "Permitido"
+
+    @field_validator("resource")
+    @classmethod
+    def _clean_resource(cls, value: str) -> str:
+        # Sin caracteres de control (saltos de línea, tabuladores...) para que nadie pueda forjar
+        # líneas falsas en el log. El separador " · " del frontend es legítimo y se conserva.
+        if _CONTROL_CHARS.search(value):
+            raise ValueError("El recurso no puede contener caracteres de control.")
+        value = value.strip()
+        if not value:
+            raise ValueError("El recurso no puede estar vacío.")
+        return value
 
 
 class RiskSimulationRequest(BaseModel):
@@ -2536,14 +2552,27 @@ MAX_REPORT_BYTES = _env_positive_int("MAX_REPORT_BYTES", 50 * 1024 * 1024, max_v
 
 
 def _format_size_limit(max_bytes: int) -> str:
-    """Límite legible: MB desde 1 MiB, KB por debajo (nunca "0 MB")."""
-    if max_bytes >= 1024 * 1024:
-        return f"{max_bytes / (1024 * 1024):g} MB"
-    return f"{max(1, max_bytes // 1024)} KB"
+    """Límite legible: bytes bajo 1 KiB, KB enteros bajo 1 MiB y MB (coma decimal) desde 1 MiB."""
+    if max_bytes < 1024:
+        return f"{max_bytes} bytes"
+    if max_bytes < 1024 * 1024:
+        return f"{max_bytes // 1024} KB"
+    megabytes = round(max_bytes / (1024 * 1024), 1)
+    return f"{megabytes:g}".replace(".", ",") + " MB"
 
 
-async def _read_limited_body(request: Request, max_bytes: int) -> bytes:
-    """Lee el cuerpo en bloques y corta con 413 en cuanto supera `max_bytes` (sin cargarlo entero)."""
+# Tope global de subidas simultáneas de reportes. Un contador entero es seguro en un único bucle
+# de eventos: entre la comprobación y el incremento no hay ningún `await`.
+MAX_CONCURRENT_REPORT_UPLOADS = _env_positive_int("MAX_CONCURRENT_REPORT_UPLOADS", 4, max_value=1000)
+_active_report_uploads = 0
+
+
+async def _stream_body_to_file(request: Request, max_bytes: int, destination: Path) -> int:
+    """Guarda el cuerpo en `destination` por bloques y devuelve los bytes escritos.
+
+    Corta con 413 en cuanto supera `max_bytes`. La escritura va por anyio para no bloquear el
+    bucle de eventos. El borrado del archivo parcial es responsabilidad de quien llama.
+    """
     too_large = HTTPException(
         status_code=413,
         detail=f"El reporte supera el tamaño máximo de {_format_size_limit(max_bytes)}.",
@@ -2551,14 +2580,14 @@ async def _read_limited_body(request: Request, max_bytes: int) -> bytes:
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > max_bytes:
         raise too_large
-    chunks: list[bytes] = []
     received = 0
-    async for chunk in request.stream():
-        received += len(chunk)
-        if received > max_bytes:
-            raise too_large
-        chunks.append(chunk)
-    return b"".join(chunks)
+    async with await anyio.open_file(destination, "wb") as output:
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > max_bytes:
+                raise too_large
+            await output.write(chunk)
+    return received
 
 
 @app.get("/api/generated-reports")
@@ -2608,15 +2637,44 @@ async def save_generated_report(
     extension = extensions.get(content_type)
     if extension is None:
         raise HTTPException(status_code=415, detail="Formato de reporte no compatible.")
-    body = await _read_limited_body(request, MAX_REPORT_BYTES)
-    if not body:
-        raise HTTPException(status_code=422, detail="El archivo de reporte está vacío.")
+    global _active_report_uploads
+    if _active_report_uploads >= MAX_CONCURRENT_REPORT_UPLOADS:
+        raise HTTPException(
+            status_code=429,
+            detail="Hay demasiadas subidas de reportes en curso. Inténtalo de nuevo en unos segundos.",
+            headers={"Retry-After": "5"},
+        )
+    _active_report_uploads += 1
+    try:
+        return await _store_generated_report(
+            request, name, report_type, period, section_list, extension, user,
+        )
+    finally:
+        _active_report_uploads -= 1
 
+
+async def _store_generated_report(
+    request: Request,
+    name: str,
+    report_type: str,
+    period: str,
+    section_list: list[str],
+    extension: str,
+    user: dict[str, Any],
+) -> dict[str, Any]:
     report_id = str(uuid.uuid4())
     file_name = f"{report_id}{extension}"
     file_path = database.REPORTS_PATH / file_name
+    temp_path = database.REPORTS_PATH / f".{report_id}.part"
+    stored = False
     try:
-        file_path.write_bytes(body)
+        try:
+            size = await _stream_body_to_file(request, MAX_REPORT_BYTES, temp_path)
+            if size == 0:
+                raise HTTPException(status_code=422, detail="El archivo de reporte está vacío.")
+            await anyio.to_thread.run_sync(os.replace, temp_path, file_path)
+        except ClientDisconnect as error:
+            raise HTTPException(status_code=400, detail="Se interrumpió la subida del reporte antes de terminar.") from error
         with database.connection() as conn:
             row = conn.execute(
                 """
@@ -2627,7 +2685,7 @@ async def save_generated_report(
                 """,
                 (
                     report_id, file_name, name, report_type, period, user["username"], user["role"],
-                    Jsonb(section_list), len(body),
+                    Jsonb(section_list), size,
                 ),
             ).fetchone()
             conn.execute(
@@ -2637,11 +2695,28 @@ async def save_generated_report(
                 """,
                 (user["username"], user["role"], f"{report_type} · {period}"),
             )
+        stored = True
         return _public_report(row)
+    except HTTPException:
+        raise
     except Exception as error:
-        file_path.unlink(missing_ok=True)
         logger.exception("No se pudo persistir el reporte generado.")
         raise HTTPException(status_code=503, detail="No se pudo guardar el reporte.") from error
+    finally:
+        # También ante cancelaciones (asyncio.CancelledError no es Exception): no deja archivos huérfanos.
+        if not stored:
+            temp_path.unlink(missing_ok=True)
+            file_path.unlink(missing_ok=True)
+
+
+def _log_report_access(user: dict[str, Any], action: str, resource: str, result: str) -> None:
+    """Registra la consulta/descarga en el servidor; un fallo del log no debe romper la descarga."""
+    try:
+        _append_access_event(
+            username=user["username"], role=user["role"], action=action, resource=resource, result=result,
+        )
+    except Exception:
+        logger.exception("No se pudo registrar el evento de acceso al reporte.")
 
 
 @app.get("/api/generated-reports/{report_id}")
@@ -2655,11 +2730,17 @@ def download_generated_report(
         with database.connection() as conn:
             report = conn.execute("SELECT * FROM generated_reports WHERE id = %s", (report_id,)).fetchone()
         # Mismo 404 que si no existiera: no se revela qué reportes de otros módulos hay.
-        if not report or not access_policy.can_access_report_type(user, report["report_type"]):
+        if not report:
+            raise HTTPException(status_code=404, detail="No se encontró el reporte solicitado.")
+        action = "Descarga de reporte" if download else "Consulta de reporte"
+        resource = f"{report['report_type']} · RPT-{report['seq']:03d}"
+        if not access_policy.can_access_report_type(user, report["report_type"]):
+            _log_report_access(user, action, resource, "Denegado")
             raise HTTPException(status_code=404, detail="No se encontró el reporte solicitado.")
         file_path = database.REPORTS_PATH / report["file_name"]
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="El archivo del reporte ya no está disponible.")
+        _log_report_access(user, action, resource, "Permitido")
         disposition = "attachment" if download else "inline"
         return FileResponse(file_path, filename=report["file_name"], content_disposition_type=disposition)
     except HTTPException:
