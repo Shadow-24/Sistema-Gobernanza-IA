@@ -166,18 +166,23 @@ class RequestBodyLimitMiddleware:
         self.app = app
 
     @staticmethod
-    def _limits_for(path: str) -> tuple[int, float]:
-        """Devuelve (tope de bytes, plazo en segundos) según la ruta, nunca según el Content-Type.
+    def _limits_for(path: str, content_type: str = "") -> tuple[int, float]:
+        """Devuelve (tope de bytes, plazo en segundos) según la ruta.
 
-        Las rutas de formulario solo procesan multipart/urlencoded (con otro tipo, Starlette no lee el
-        cuerpo y FastAPI responde 422) y la de reportes rechaza los tipos no admitidos con 415, así que
-        ignorar el Content-Type no rechaza nada legítimo y evita que se elija el tope con él.
+        El tope grande depende de la ruta, no de lo que declare el cliente: una ruta JSON nunca
+        obtiene más que MAX_JSON_BODY_BYTES. En las rutas de formulario el tope grande solo aplica
+        a `multipart/form-data` (lo que envía la interfaz, con los archivos en disco); cualquier otro
+        tipo, urlencoded incluido (que Starlette guarda entero en memoria), recibe el tope JSON.
+        La ruta de reportes rechaza con 415 los tipos no admitidos.
         """
+        is_multipart = content_type.split(";", 1)[0].strip().lower() == "multipart/form-data"
         if path in MULTI_FILE_FORM_PATHS:
-            return MAX_MULTI_FILE_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
-        if any(pattern.match(path) for pattern in SINGLE_FILE_FORM_PATH_PATTERNS):
-            return MAX_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
-        if path in RAW_BODY_PATHS:
+            if is_multipart:
+                return MAX_MULTI_FILE_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
+        elif any(pattern.match(path) for pattern in SINGLE_FILE_FORM_PATH_PATTERNS):
+            if is_multipart:
+                return MAX_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
+        elif path in RAW_BODY_PATHS:
             return MAX_REQUEST_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
         return MAX_JSON_BODY_BYTES, JSON_BODY_TIMEOUT_SECONDS
 
@@ -206,7 +211,8 @@ class RequestBodyLimitMiddleware:
                 400, "La petición no puede repetir las cabeceras Content-Type o Content-Length.",
             ))
             return
-        limit, timeout = self._limits_for(scope["path"])
+        content_type = content_types[0].decode("latin-1") if content_types else ""
+        limit, timeout = self._limits_for(scope["path"], content_type)
         declared = lengths[0] if lengths else b""
         if declared.isdigit() and int(declared) > limit:
             await self._respond(send, self._too_large(limit))
@@ -291,13 +297,14 @@ class RequestBodyLimitMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
-# Límites de formularios multipart de FastAPI/Starlette: `max_part_size` (1 MB por defecto) solo acota
-# los campos de texto; los archivos NO tienen tope propio, por eso el middleware es el límite real
-# de bytes. Se acota además el número de partes (la interfaz envía como mucho 5 archivos).
+# Límites de formularios multipart de FastAPI/Starlette: `max_part_size` solo acota los campos de texto
+# (cada formulario tiene como mucho uno: `category` o `risk` con el JSON del riesgo, de pocos KB) y se
+# guardan en memoria, así que 10 campos x 256 KB acotan ese uso a ~2,5 MB. Los archivos NO tienen tope
+# propio: el límite real de bytes es el middleware. La interfaz envía como mucho 5 archivos.
 app = FastAPI(
     title="Gobernanza de datos sectoriales",
     lifespan=lifespan,
-    form_limits={"max_files": 20, "max_fields": 50, "max_part_size": 1024 * 1024},
+    form_limits={"max_files": 10, "max_fields": 10, "max_part_size": 256 * 1024},
 )
 database_initialized = threading.Event()
 authentication_initialized = threading.Event()
