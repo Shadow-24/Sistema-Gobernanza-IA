@@ -13,7 +13,8 @@ const apiProxy = {
 };
 
 // publicDir está desactivado para no copiar public/imports (≈77 MB de fuentes) a dist. Esas fuentes
-// solo se sirven autenticadas por /api/source-files. Lo único público son las fuentes de PDF.js:
+// solo se sirven autenticadas: los originales por /api/source-files (permiso Fuentes) y los datos
+// derivados por /api/datasets/*. Lo único público son las fuentes de PDF.js:
 // en desarrollo se sirven desde public/pdfjs y en el build se copian a dist/pdfjs.
 const PUBLIC_ASSET_DIR = "pdfjs";
 

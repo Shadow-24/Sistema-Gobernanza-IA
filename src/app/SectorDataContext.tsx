@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import { CSVRow } from "../utils/csvParser";
-import { HydrocarbonData } from "../utils/hydrocarbonData";
+import { HydrocarbonData, loadHydrocarbonData } from "../utils/hydrocarbonData";
 import { OperationalData } from "../utils/operationalData";
 import { apiRequest } from "./apiClient";
 import { useAuth } from "./AuthContext";
@@ -90,13 +90,19 @@ export function SectorDataProvider({ children }: { children: React.ReactNode }) 
       .finally(() => {
         if (active) setLoading(false);
       });
-    apiRequest<HydrocarbonData>("/api/datasets/hydrocarbons")
-      .then((data) => { if (active) setHydrocarbonData(data); })
-      .catch((error: unknown) => {
-        console.error("No se pudieron cargar los datos de hidrocarburos:", error);
-        if (active) setHydrocarbonError(error instanceof Error ? error.message : "No se pudieron cargar los datos de hidrocarburos.");
-      })
-      .finally(() => { if (active) setHydrocarbonLoading(false); });
+    // Los datos de hidrocarburos exigen el permiso `dashboard`; sin él no se consultan (el servidor respondería 403).
+    if (user.permissions.includes("dashboard")) {
+      loadHydrocarbonData()
+        .then((data) => { if (active) setHydrocarbonData(data); })
+        .catch((error: unknown) => {
+          console.error("No se pudieron cargar los datos de hidrocarburos:", error);
+          if (active) setHydrocarbonError(error instanceof Error ? error.message : "No se pudieron cargar los datos de hidrocarburos.");
+        })
+        .finally(() => { if (active) setHydrocarbonLoading(false); });
+    } else {
+      setHydrocarbonData(null);
+      setHydrocarbonLoading(false);
+    }
     apiRequest<OperationalData>("/api/datasets/operations")
       .then((data) => { if (active) setOperationalData(data); })
       .catch((error: unknown) => {
