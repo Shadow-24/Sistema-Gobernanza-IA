@@ -255,6 +255,31 @@ presentan datos de rutas, existencias o alertas que no estén en las fuentes.
   reportes. Los contadores de subidas viven en memoria de cada proceso: con varios
   workers de uvicorn (p. ej. `WEB_CONCURRENCY`) los topes efectivos se multiplican
   por el número de workers; las imágenes actuales arrancan uno solo.
+- **Límites globales del cuerpo (antes de autenticar).** Las peticiones
+  `POST`/`PUT`/`PATCH` a `/api/*` pasan por un middleware ASGI
+  (`RequestBodyLimitMiddleware` en `api/main.py`) que acota el cuerpo antes de que
+  FastAPI/Starlette procese el multipart (que vuelca a disco las partes de más de
+  1 MB sin tope propio) y antes de comprobar la sesión. Variables opcionales:
+  `MAX_REQUEST_BODY_BYTES` (por defecto 60 MB; nunca queda por debajo de
+  `MAX_REPORT_BYTES`: si se configura menos, se usa `MAX_REPORT_BYTES` y se avisa en
+  el log), `MAX_FORM_BODY_BYTES` (formularios `multipart/form-data` y
+  `application/x-www-form-urlencoded`; por defecto 12 MB = 10 MB de evidencia +
+  sobrecarga) y `REQUEST_BODY_TIMEOUT_SECONDS` (plazo total de lectura del cuerpo,
+  por defecto 150 s; siempre al menos `REPORT_UPLOAD_TIMEOUT_SECONDS` + 30 s). Si
+  `Content-Length` supera el límite se responde 413 sin invocar la aplicación; si el
+  cuerpo llega por bloques (sin `Content-Length`) se corta con 413 al superarlo, y si
+  el plazo se agota, 408; ambas respuestas llevan `Connection: close`. El
+  endpoint multiarchivo `POST /api/ai-governance/risks` (hasta 5 archivos de 10 MB)
+  usa un tope derivado de 52 MB (acotado por `MAX_REQUEST_BODY_BYTES`) para no
+  rechazar subidas válidas. `POST /api/generated-reports` conserva sus propios
+  límites (`MAX_REPORT_BYTES`, `REPORT_UPLOAD_TIMEOUT_SECONDS`, 413/408/429 con sus
+  mensajes), que quedan por debajo de los globales. Además, FastAPI acota el número
+  de partes de un formulario (`form_limits`: 20 archivos, 50 campos, 1 MB por campo
+  de texto; los archivos no tienen tope por parte en Starlette, por eso el límite de
+  bytes lo da el middleware). Los contenedores arrancan uvicorn con
+  `--limit-concurrency 100` (con más de 100 conexiones simultáneas uvicorn responde
+  503; las comprobaciones de salud cuentan y, bajo un ataque de conexiones lentas,
+  también pueden recibir 503) y `--timeout-keep-alive 5`.
 - `GET /api/datasets` solo devuelve `facilities`, `complaints`, `fuelDictionary`,
   `cases` y `resolutions` (`PUBLIC_DATASET_KEYS`); el resto tiene endpoint propio:
   hidrocarburos exige Dashboard y `GET /api/datasets/operations` (datos

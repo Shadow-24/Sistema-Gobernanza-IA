@@ -63,7 +63,202 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Gobernanza de datos sectoriales", lifespan=lifespan)
+def _env_positive_int(name: str, default: int, max_value: int | None = None) -> int:
+    """Entero positivo desde el entorno; inválido/<=0 -> default; por encima de `max_value` se acota al techo."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    if value <= 0:
+        return default
+    return min(value, max_value) if max_value is not None else value
+
+
+def _format_size_limit(max_bytes: int) -> str:
+    """Límite legible: bytes bajo 1 KiB, KB enteros bajo 1 MiB y MB (coma decimal) desde 1 MiB."""
+    if max_bytes < 1024:
+        return f"{max_bytes} bytes"
+    if max_bytes < 1024 * 1024:
+        return f"{max_bytes // 1024} KB"
+    megabytes = round(max_bytes / (1024 * 1024), 1)
+    return f"{megabytes:g}".replace(".", ",") + " MB"
+
+
+# Los topes de reportes se definen aquí (antes del middleware de límites) porque los límites globales
+# del cuerpo deben quedar por encima de ellos.
+MAX_REPORT_BYTES = _env_positive_int("MAX_REPORT_BYTES", 50 * 1024 * 1024, max_value=500 * 1024 * 1024)
+REPORT_UPLOAD_TIMEOUT_SECONDS = _env_positive_int("REPORT_UPLOAD_TIMEOUT_SECONDS", 120, max_value=3600)
+
+# Límites globales del cuerpo de las peticiones /api/* con cuerpo (POST/PUT/PATCH). Se aplican ANTES
+# de autenticar y de que FastAPI/Starlette procese el multipart (que vuelca a disco las partes de más
+# de 1 MB sin límite propio). Los límites precisos de cada endpoint (413/408 de reportes, 10 MB por
+# evidencia) siguen vigentes: estos topes solo cortan lo desproporcionado.
+MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024  # delimitadores, cabeceras de parte y campo de texto (<= 1 MB)
+_requested_request_body_bytes = _env_positive_int("MAX_REQUEST_BODY_BYTES", 60 * 1024 * 1024, max_value=1024 * 1024 * 1024)
+# Nunca por debajo de MAX_REPORT_BYTES: si no, el 413 genérico taparía el mensaje preciso de reportes
+# y un reporte válido sería rechazado.
+MAX_REQUEST_BODY_BYTES = max(_requested_request_body_bytes, MAX_REPORT_BYTES)
+# Formularios (multipart/urlencoded) de un solo archivo: MAX_AI_EVIDENCE_BYTES (10 MB) + sobrecarga.
+MAX_FORM_BODY_BYTES = min(
+    _env_positive_int("MAX_FORM_BODY_BYTES", MAX_AI_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES, max_value=1024 * 1024 * 1024),
+    MAX_REQUEST_BODY_BYTES,
+)
+# Único endpoint multiarchivo (hasta MAX_AI_RISK_EVIDENCE_FILES de 10 MB c/u): su tope se deriva para
+# no rechazar una solicitud válida que la interfaz sí permite (5 x 10 MB = 50 MB).
+MULTI_FILE_FORM_PATHS = frozenset({"/api/ai-governance/risks"})
+MAX_MULTI_FILE_FORM_BODY_BYTES = min(
+    max(MAX_FORM_BODY_BYTES, MAX_AI_RISK_EVIDENCE_FILES * MAX_AI_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES),
+    MAX_REQUEST_BODY_BYTES,
+)
+_requested_body_timeout = _env_positive_int("REQUEST_BODY_TIMEOUT_SECONDS", 150, max_value=3600)
+# Debe superar el plazo de reportes para que su propio 408 (con su mensaje) llegue primero.
+REQUEST_BODY_TIMEOUT_SECONDS = max(_requested_body_timeout, REPORT_UPLOAD_TIMEOUT_SECONDS + 30)
+if MAX_REQUEST_BODY_BYTES != _requested_request_body_bytes:
+    logger.warning(
+        "MAX_REQUEST_BODY_BYTES (%s) es menor que MAX_REPORT_BYTES; se usa %s.",
+        _requested_request_body_bytes, MAX_REQUEST_BODY_BYTES,
+    )
+if REQUEST_BODY_TIMEOUT_SECONDS != _requested_body_timeout:
+    logger.warning(
+        "REQUEST_BODY_TIMEOUT_SECONDS (%s) debe superar REPORT_UPLOAD_TIMEOUT_SECONDS; se usa %s.",
+        _requested_body_timeout, REQUEST_BODY_TIMEOUT_SECONDS,
+    )
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_FORM_CONTENT_TYPES = frozenset({"multipart/form-data", "application/x-www-form-urlencoded"})
+
+
+class _RequestBodyLimitError(Exception):
+    """Cuerpo por encima del límite o fuera de plazo; lo convierte en 413/408 el middleware."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class RequestBodyLimitMiddleware:
+    """Middleware ASGI puro que acota tamaño y duración del cuerpo de las peticiones /api/*.
+
+    Es ASGI puro (no `BaseHTTPMiddleware`) para envolver `receive` sin almacenar el cuerpo en
+    memoria. Si el límite se supera, el `receive` envuelto lanza `_RequestBodyLimitError`: la
+    excepción atraviesa el lector del multipart de Starlette (que cierra sus archivos temporales)
+    o el lector manual de reportes, deja de leer el cuerpo y aquí se responde 413/408. Si algún
+    manejador intermedio capturase la excepción y respondiera otra cosa, se descarta esa respuesta
+    y se envía la 413/408, para que el resultado no dependa de cada endpoint.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    @staticmethod
+    def _limit_for(scope: dict[str, Any], headers: dict[bytes, bytes]) -> int:
+        content_type = headers.get(b"content-type", b"").decode("latin-1").split(";", 1)[0].strip().lower()
+        if content_type in _FORM_CONTENT_TYPES:
+            if scope["path"] in MULTI_FILE_FORM_PATHS:
+                return MAX_MULTI_FILE_FORM_BODY_BYTES
+            return MAX_FORM_BODY_BYTES
+        return MAX_REQUEST_BODY_BYTES
+
+    @staticmethod
+    def _too_large(limit: int) -> _RequestBodyLimitError:
+        return _RequestBodyLimitError(
+            413, f"El cuerpo de la petición supera el tamaño máximo de {_format_size_limit(limit)}.",
+        )
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in _BODY_METHODS
+            or not scope["path"].startswith("/api/")
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope["headers"])
+        limit = self._limit_for(scope, headers)
+        declared = headers.get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > limit:
+            await self._respond(send, self._too_large(limit))
+            return
+
+        received = 0
+        deadline: float | None = None
+        body_complete = False
+        response_started = False
+        failure: _RequestBodyLimitError | None = None
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received, deadline, body_complete, failure
+            # Terminado el cuerpo, los `receive` posteriores (p. ej. escuchar la desconexión durante una
+            # descarga larga) no se limitan.
+            if body_complete:
+                return await receive()
+            if failure is not None:
+                raise failure
+            now = anyio.current_time()
+            if deadline is None:
+                deadline = now + REQUEST_BODY_TIMEOUT_SECONDS
+            with anyio.move_on_after(max(deadline - now, 0)) as scope_timeout:
+                message = await receive()
+            if scope_timeout.cancel_called:
+                failure = _RequestBodyLimitError(
+                    408, f"La lectura del cuerpo superó el tiempo máximo de {REQUEST_BODY_TIMEOUT_SECONDS} segundos.",
+                )
+                raise failure
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    failure = self._too_large(limit)
+                    raise failure
+                if not message.get("more_body", False):
+                    body_complete = True
+            return message
+
+        async def guarded_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if failure is not None and not response_started:
+                return  # la respuesta del endpoint se descarta; responde el middleware
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, guarded_send)
+        except _RequestBodyLimitError as error:
+            if response_started:
+                raise
+            await self._respond(send, error)
+            return
+        except Exception:
+            if failure is None or response_started:
+                raise
+        if failure is not None and not response_started:
+            await self._respond(send, failure)
+
+    @staticmethod
+    async def _respond(send: Any, error: _RequestBodyLimitError) -> None:
+        body = json.dumps({"detail": error.detail}, ensure_ascii=False).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": error.status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+                # Parte del cuerpo queda sin leer: la conexión no puede reutilizarse.
+                (b"connection", b"close"),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+# Límites de formularios multipart de FastAPI/Starlette: `max_part_size` (1 MB por defecto) solo acota
+# los campos de texto; los archivos NO tienen tope propio, por eso el middleware es el límite real
+# de bytes. Se acota además el número de partes (la interfaz envía como mucho 5 archivos).
+app = FastAPI(
+    title="Gobernanza de datos sectoriales",
+    lifespan=lifespan,
+    form_limits={"max_files": 20, "max_fields": 50, "max_part_size": 1024 * 1024},
+)
 database_initialized = threading.Event()
 authentication_initialized = threading.Event()
 AUTHENTICATION_PATHS = {
@@ -90,6 +285,11 @@ async def require_initialized_database(request: Request, call_next: Any) -> Resp
                 content={"detail": "Los datos iniciales todavía se están preparando. Intenta de nuevo en unos minutos."},
             )
     return await call_next(request)
+
+
+# Se registra después del middleware anterior, así que es el más externo: el cuerpo se acota antes
+# de que cualquier otra capa (incluida `BaseHTTPMiddleware`) o el multipart lo lean.
+app.add_middleware(RequestBodyLimitMiddleware)
 
 
 class DemandForecastRequest(BaseModel):
@@ -1089,17 +1289,6 @@ def preview_source_file(
     except Exception as error:
         logger.exception("No se pudo generar la vista previa de la fuente.")
         raise HTTPException(status_code=503, detail="No se pudo consultar la vista previa de la fuente.") from error
-
-
-def _env_positive_int(name: str, default: int, max_value: int | None = None) -> int:
-    """Entero positivo desde el entorno; inválido/<=0 -> default; por encima de `max_value` se acota al techo."""
-    try:
-        value = int(os.environ.get(name, ""))
-    except ValueError:
-        return default
-    if value <= 0:
-        return default
-    return min(value, max_value) if max_value is not None else value
 
 
 # Bloqueo por usuario con retraso progresivo (no se limita por IP: access_events no la guarda).
@@ -2576,17 +2765,6 @@ def get_road_impact_model(user: dict[str, Any] = Depends(get_current_user)) -> d
     return risk_model.model_status(IMPORTS_PATH)
 
 
-MAX_REPORT_BYTES = _env_positive_int("MAX_REPORT_BYTES", 50 * 1024 * 1024, max_value=500 * 1024 * 1024)
-
-
-def _format_size_limit(max_bytes: int) -> str:
-    """Límite legible: bytes bajo 1 KiB, KB enteros bajo 1 MiB y MB (coma decimal) desde 1 MiB."""
-    if max_bytes < 1024:
-        return f"{max_bytes} bytes"
-    if max_bytes < 1024 * 1024:
-        return f"{max_bytes // 1024} KB"
-    megabytes = round(max_bytes / (1024 * 1024), 1)
-    return f"{megabytes:g}".replace(".", ",") + " MB"
 
 
 # Tope global de subidas simultáneas de reportes. Un contador entero es seguro en un único bucle
@@ -2598,7 +2776,6 @@ _active_report_uploads = 0
 # lentos podría ocupar todas las plazas globales. Mismo razonamiento que el contador global:
 # no hay `await` entre comprobar e incrementar.
 MAX_REPORT_UPLOADS_PER_USER = _env_positive_int("MAX_REPORT_UPLOADS_PER_USER", 1, max_value=1000)
-REPORT_UPLOAD_TIMEOUT_SECONDS = _env_positive_int("REPORT_UPLOAD_TIMEOUT_SECONDS", 120, max_value=3600)
 _active_report_uploads_by_user: dict[str, int] = {}
 
 
