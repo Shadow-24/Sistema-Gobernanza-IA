@@ -13,10 +13,12 @@ const apiProxy = {
 };
 
 // publicDir está desactivado para no copiar todos los CSV a dist; se sirven solo las rutas que el frontend consulta.
+// public/imports no se expone: los originales se descargan por /api/source-files (permiso Fuentes)
+// y los datos derivados por /api/datasets/*.
 const servePublicAssets = (): Plugin => {
   const middleware: Connect.NextHandleFunction = (req, res, next) => {
     const url = decodeURIComponent((req.url ?? "").split("?")[0]);
-    if (!/^\/(imports|pdfjs)\//.test(url) || url.includes("..")) return next();
+    if (!/^\/pdfjs\//.test(url) || url.includes("..")) return next();
     const file = path.join(__dirname, "public", url);
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return next();
     res.setHeader("Content-Type", "application/octet-stream");

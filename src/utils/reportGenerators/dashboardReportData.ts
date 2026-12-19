@@ -22,7 +22,7 @@ function chart(title: string, rows: { label: string; value: number }[], color: s
 }
 
 export function hydrocarbonContent(data: HydrocarbonData | null): DashboardSectionContent {
-  if (!data) return { records: [], note: "No se pudieron cargar los archivos de hidrocarburos (Determinación 2026 y supervisiones/PAS)." };
+  if (!data) return { records: [], note: "No se pudieron cargar los datos de hidrocarburos (determinaciones y supervisiones/PAS importadas en PostgreSQL)." };
   const determinations = data.determinations;
   const supervisions = data.supervision;
   const latestDetermination = determinations[determinations.length - 1];
