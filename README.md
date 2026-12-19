@@ -17,6 +17,11 @@ npm install
 python -m pip install -r requirements.txt
 ```
 
+`xlsx` (SheetJS) se instala desde `https://cdn.sheetjs.com/`, donde SheetJS publica
+las versiones corregidas (la de npm, 0.18.5, tiene avisos de seguridad sin
+corrección). `npm install`/`npm ci` y los builds de Docker o Render necesitan
+acceso a ese dominio; `package-lock.json` fija el hash `sha512` del paquete.
+
 ### PostgreSQL local
 
 La aplicación guarda los datasets sectoriales, las cuentas/sesiones, eventos de
