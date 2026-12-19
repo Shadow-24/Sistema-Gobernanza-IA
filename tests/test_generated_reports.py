@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -575,7 +577,7 @@ class ReportUploadRobustnessTests(unittest.TestCase):
             yield  # pragma: no cover
 
         with patch.object(database, "connection", broken):
-            with self.assertLogs(database.logger, level=logging.WARNING):
+            with self.assertLogs(database.logger, level=logging.ERROR):
                 database.resync_report_sequence()
 
     def test_resync_does_not_swallow_keyboard_interrupt(self) -> None:
@@ -584,6 +586,107 @@ class ReportUploadRobustnessTests(unittest.TestCase):
         with patch.object(database, "connection", fake_connection(conn)):
             with self.assertRaises(KeyboardInterrupt):
                 database.resync_report_sequence()
+
+
+class ReportUploadAbuseProtectionTests(unittest.TestCase):
+    """Tope por usuario y plazo total de lectura del cuerpo."""
+
+    # Se reutilizan los auxiliares sin heredar (heredar volvería a ejecutar todas las pruebas base).
+    _save = ReportUploadRobustnessTests._save
+    _files = ReportUploadRobustnessTests._files
+    _ok_conn = ReportUploadRobustnessTests._ok_conn
+    _cancelled_request = staticmethod(ReportUploadRobustnessTests._cancelled_request)
+
+    def setUp(self) -> None:
+        ReportUploadRobustnessTests.setUp(self)
+        patcher = patch.object(api_main, "_active_report_uploads_by_user", {})
+        self.by_user = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _stalled_request() -> Request:
+        async def receive():
+            await asyncio.sleep(30)
+            return {"type": "http.disconnect"}
+
+        scope = {"type": "http", "method": "POST", "path": "/x", "headers": [(b"content-type", b"application/pdf")]}
+        return Request(scope, receive)
+
+    def test_per_user_cap_returns_429_with_distinct_message_and_keeps_counters(self) -> None:
+        self.by_user["u"] = 1
+        with patch.object(api_main, "MAX_REPORT_UPLOADS_PER_USER", 1):
+            with self.assertRaises(HTTPException) as error:
+                self._save(make_request(b"%PDF"))
+        self.assertEqual(error.exception.status_code, 429)
+        self.assertEqual(error.exception.headers["Retry-After"], "5")
+        self.assertIn("Ya tienes una subida", error.exception.detail)
+        self.assertEqual(api_main._active_report_uploads, 0)
+        self.assertEqual(self.by_user, {"u": 1})
+
+    def test_other_users_are_not_blocked_by_one_user(self) -> None:
+        self.by_user["otro"] = 1
+        self._save(make_request(b"%PDF-1.7"), self._ok_conn())
+        self.assertEqual(self.by_user, {"otro": 1})
+
+    def test_user_slot_is_released_after_success_and_failure(self) -> None:
+        self._save(make_request(b"%PDF-1.7"), self._ok_conn())
+        self.assertEqual(self.by_user, {})
+        with self.assertRaises(HTTPException):
+            self._save(make_request(b""))
+        self.assertEqual(self.by_user, {})
+
+    def test_user_slot_is_released_on_cancellation(self) -> None:
+        with self.assertRaises(asyncio.CancelledError):
+            self._save(self._cancelled_request())
+        self.assertEqual(self.by_user, {})
+        self.assertEqual(api_main._active_report_uploads, 0)
+        self.assertEqual(self._files(), [])
+
+    def test_slow_body_times_out_with_408_and_cleans_up(self) -> None:
+        with patch.object(api_main, "REPORT_UPLOAD_TIMEOUT_SECONDS", 0.2):
+            with self.assertRaises(HTTPException) as error:
+                self._save(self._stalled_request())
+        self.assertEqual(error.exception.status_code, 408)
+        self.assertIn("tiempo máximo", error.exception.detail)
+        self.assertEqual(self._files(), [])
+        self.assertEqual(api_main._active_report_uploads, 0)
+        self.assertEqual(self.by_user, {})
+
+
+class StaleReportPartCleanupTests(unittest.TestCase):
+    def test_removes_only_old_part_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old, fresh, report = root / ".old.part", root / ".fresh.part", root / "r.pdf"
+            for path in (old, fresh, report):
+                path.write_bytes(b"x")
+            stale = time.time() - 2 * 3600
+            os.utime(old, (stale, stale))
+            os.utime(report, (stale, stale))
+            with patch.object(database, "REPORTS_PATH", root), self.assertLogs(database.logger, level=logging.INFO):
+                removed = database.cleanup_stale_report_parts()
+            self.assertEqual(removed, 1)
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists())
+            self.assertTrue(report.exists())
+
+    def test_failure_is_not_fatal(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            part = Path(folder) / ".old.part"
+            part.write_bytes(b"x")
+            stale = time.time() - 2 * 3600
+            os.utime(part, (stale, stale))
+            with (
+                patch.object(database, "REPORTS_PATH", Path(folder)),
+                patch.object(Path, "unlink", side_effect=PermissionError("denegado")),
+                self.assertLogs(database.logger, level=logging.WARNING),
+            ):
+                self.assertEqual(database.cleanup_stale_report_parts(), 0)
+
+    def test_missing_directory_is_not_fatal(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(database, "REPORTS_PATH", Path(folder) / "no-existe"):
+                self.assertEqual(database.cleanup_stale_report_parts(), 0)
 
 
 class ReportSizeLimitMessageTests(unittest.TestCase):

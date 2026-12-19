@@ -19,7 +19,7 @@ export const REPORT_SECTION_GROUPS: ReportSectionGroup[] = [
   {
     id: "dashboard", label: "Dashboard Ejecutivo", sections: [
       { id: "demand", label: "Evaluación XGBoost de demanda observada", source: "Ventas mensuales observadas de combustibles líquidos; MAE, RMSE, MAPE/WAPE, R², baseline y SHAP", dateFilterable: false },
-      { id: "hydrocarbons", label: "Hidrocarburos: producción, canon y supervisiones", source: "Determinación 2026 y supervisiones/PAS (pestaña Dashboard > Hidrocarburos)", dateFilterable: false },
+      { id: "hydrocarbons", label: "Hidrocarburos: producción, canon y supervisiones", source: "Determinaciones mensuales (todos los años importados) y supervisiones/PAS (pestaña Dashboard > Hidrocarburos)", dateFilterable: false },
       { id: "sector-operations", label: "Operación sectorial de gas y combustibles", source: "Producción, transporte, exportación, ventas y multas (pestaña Dashboard > Operación sectorial)", dateFilterable: false },
       { id: "inventory", label: "Instalaciones y capacidad registrada", source: "CSV CDCLyOPDH 2017; no incluye existencias actuales", dateFilterable: false },
     ],

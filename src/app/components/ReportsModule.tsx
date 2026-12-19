@@ -337,7 +337,7 @@ export function ReportsModule() {
         setConfigurationReportType(null);
         return;
       }
-      if (error instanceof ApiError && error.status === 413) {
+      if (error instanceof ApiError && [408, 413, 429].includes(error.status)) {
         toast.error(error.message);
         return;
       }

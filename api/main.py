@@ -951,6 +951,12 @@ def get_authentication_readiness() -> dict[str, str]:
     return {"status": "ready"}
 
 
+# Únicos datasets que consume el frontend desde /api/datasets (SectorDataContext y reportGenerator).
+# Los demás (hydrocarbonData, operationalData, registryData, environmentalData, priceObservations)
+# tienen su propio endpoint con permiso; no deben salir por esta ruta abierta a todo usuario autenticado.
+PUBLIC_DATASET_KEYS = ("facilities", "complaints", "fuelDictionary", "cases", "resolutions")
+
+
 @app.get("/api/datasets")
 def get_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     try:
@@ -958,7 +964,7 @@ def get_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any
     except Exception as error:
         logger.exception("No se pudieron consultar los datasets de PostgreSQL.")
         raise HTTPException(status_code=503, detail="No se pudieron consultar los datasets.") from error
-    return {key: value["rows"] for key, value in datasets.items()}
+    return {key: datasets[key]["rows"] for key in PUBLIC_DATASET_KEYS if key in datasets}
 
 
 @app.get("/api/datasets/hydrocarbons")
@@ -997,7 +1003,7 @@ def get_operational_datasets(_: dict[str, Any] = Depends(get_current_user)) -> d
 
 
 @app.get("/api/datasets/imported")
-def get_imported_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+def get_imported_datasets(_: dict[str, Any] = Depends(get_source_reader)) -> dict[str, Any]:
     try:
         datasets = database.load_imported_data()
         return {
@@ -2583,6 +2589,13 @@ def _format_size_limit(max_bytes: int) -> str:
 MAX_CONCURRENT_REPORT_UPLOADS = _env_positive_int("MAX_CONCURRENT_REPORT_UPLOADS", 4, max_value=1000)
 _active_report_uploads = 0
 
+# Tope por usuario y plazo total de lectura del cuerpo: sin ellos, un solo usuario con cuerpos
+# lentos podría ocupar todas las plazas globales. Mismo razonamiento que el contador global:
+# no hay `await` entre comprobar e incrementar.
+MAX_REPORT_UPLOADS_PER_USER = _env_positive_int("MAX_REPORT_UPLOADS_PER_USER", 1, max_value=1000)
+REPORT_UPLOAD_TIMEOUT_SECONDS = _env_positive_int("REPORT_UPLOAD_TIMEOUT_SECONDS", 120, max_value=3600)
+_active_report_uploads_by_user: dict[str, int] = {}
+
 
 async def _stream_body_to_file(request: Request, max_bytes: int, destination: Path) -> int:
     """Guarda el cuerpo en `destination` por bloques y devuelve los bytes escritos.
@@ -2655,19 +2668,33 @@ async def save_generated_report(
     if extension is None:
         raise HTTPException(status_code=415, detail="Formato de reporte no compatible.")
     global _active_report_uploads
+    username = user["username"]
+    # Se comprueban ambos topes antes de incrementar cualquiera, para no dejar contadores desfasados.
     if _active_report_uploads >= MAX_CONCURRENT_REPORT_UPLOADS:
         raise HTTPException(
             status_code=429,
             detail="Hay demasiadas subidas de reportes en curso. Inténtalo de nuevo en unos segundos.",
             headers={"Retry-After": "5"},
         )
+    if _active_report_uploads_by_user.get(username, 0) >= MAX_REPORT_UPLOADS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail="Ya tienes una subida de reporte en curso. Espera a que termine antes de iniciar otra.",
+            headers={"Retry-After": "5"},
+        )
     _active_report_uploads += 1
+    _active_report_uploads_by_user[username] = _active_report_uploads_by_user.get(username, 0) + 1
     try:
         return await _store_generated_report(
             request, name, report_type, period, section_list, extension, user,
         )
     finally:
         _active_report_uploads -= 1
+        remaining = _active_report_uploads_by_user.get(username, 1) - 1
+        if remaining > 0:
+            _active_report_uploads_by_user[username] = remaining
+        else:
+            _active_report_uploads_by_user.pop(username, None)
 
 
 async def _store_generated_report(
@@ -2686,12 +2713,19 @@ async def _store_generated_report(
     stored = False
     try:
         try:
-            size = await _stream_body_to_file(request, MAX_REPORT_BYTES, temp_path)
+            # Plazo total de lectura del cuerpo (anti slow-upload); el .part lo borra el `finally`.
+            with anyio.fail_after(REPORT_UPLOAD_TIMEOUT_SECONDS):
+                size = await _stream_body_to_file(request, MAX_REPORT_BYTES, temp_path)
             if size == 0:
                 raise HTTPException(status_code=422, detail="El archivo de reporte está vacío.")
             await anyio.to_thread.run_sync(os.replace, temp_path, file_path)
         except ClientDisconnect as error:
             raise HTTPException(status_code=400, detail="Se interrumpió la subida del reporte antes de terminar.") from error
+        except TimeoutError as error:
+            raise HTTPException(
+                status_code=408,
+                detail=f"La subida del reporte superó el tiempo máximo de {REPORT_UPLOAD_TIMEOUT_SECONDS} segundos.",
+            ) from error
         with database.connection() as conn:
             row = conn.execute(
                 """

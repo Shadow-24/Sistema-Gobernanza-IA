@@ -582,6 +582,7 @@ def initialize_database(on_authentication_ready: Callable[[], None] | None = Non
         on_authentication_ready()
 
     REPORTS_PATH.mkdir(parents=True, exist_ok=True)
+    cleanup_stale_report_parts()
     source_sync_started = time.perf_counter()
     logger.info("Iniciando sincronización del catálogo de fuentes.")
     changed_sources, source_checksums = import_source_files()
@@ -602,6 +603,32 @@ def initialize_database(on_authentication_ready: Callable[[], None] | None = Non
     resync_report_sequence()
 
 
+STALE_REPORT_PART_SECONDS = 3600
+
+
+def cleanup_stale_report_parts(max_age_seconds: int = STALE_REPORT_PART_SECONDS) -> int:
+    """Borra los `.*.part` huérfanos (subidas cortadas por un reinicio) y devuelve cuántos quitó.
+
+    Solo toca los de más de `max_age_seconds` para no pisar una subida viva de otro worker.
+    Nunca es fatal: cualquier fallo se registra como advertencia.
+    """
+    removed = 0
+    try:
+        cutoff = time.time() - max_age_seconds
+        for part in REPORTS_PATH.glob(".*.part"):
+            try:
+                if part.is_file() and part.stat().st_mtime < cutoff:
+                    part.unlink()
+                    removed += 1
+            except OSError:
+                logger.warning("No se pudo borrar el archivo parcial %s.", part.name, exc_info=True)
+    except Exception:
+        logger.warning("No se pudo limpiar los archivos parciales de reportes.", exc_info=True)
+    if removed:
+        logger.info("Se eliminaron %s archivos parciales de reportes antiguos.", removed)
+    return removed
+
+
 def resync_report_sequence() -> None:
     """Deja la secuencia de `generated_reports.seq` justo después del mayor código RPT-xxx.
 
@@ -614,7 +641,7 @@ def resync_report_sequence() -> None:
     transacción ya tomó y aún no confirmó, y `seq` no tiene restricción UNIQUE que lo detecte.
 
     No es fatal: LOCK y setval van en una sola transacción con `lock_timeout` de 5 s. Si no se
-    obtiene el bloqueo (o falla cualquier operación), se registra una advertencia y el arranque
+    obtiene el bloqueo (o falla cualquier operación), se registra un error (ERROR) y el arranque
     continúa; la resincronización se reintentará en el siguiente inicio.
     """
     try:
@@ -631,7 +658,7 @@ def resync_report_sequence() -> None:
                 """
             )
     except Exception:
-        logger.warning(
+        logger.error(
             "No se pudo resincronizar la secuencia de reportes; se reintentará en el próximo arranque.",
             exc_info=True,
         )

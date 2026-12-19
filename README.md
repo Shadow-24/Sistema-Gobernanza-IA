@@ -241,9 +241,20 @@ presentan datos de rutas, existencias o alertas que no estén en las fuentes.
   la API responde HTTP 413. El cuerpo se escribe por bloques en un archivo
   temporal (`.{id}.part`) que se borra en cualquier fallo, sin cargarlo entero
   en memoria. `MAX_CONCURRENT_REPORT_UPLOADS` (por defecto 4) limita las subidas
-  simultáneas; al superarlo la API responde 429 con `Retry-After: 5`. Caddy
-  aplica además `request_body max_size 60MB`, que debe mantenerse por encima de
-  `MAX_REPORT_BYTES`. Las consultas y descargas de reportes las registra el
+  simultáneas; al superarlo la API responde 429 con `Retry-After: 5`.
+  `MAX_REPORT_UPLOADS_PER_USER` (por defecto 1) limita las subidas simultáneas de
+  un mismo usuario (429 con otro mensaje, también con `Retry-After: 5`), y
+  `REPORT_UPLOAD_TIMEOUT_SECONDS` (por defecto 120) es el plazo total para leer el
+  cuerpo: si se agota, la API responde 408, borra el `.part` y libera las plazas.
+  Al arrancar se eliminan los `.*.part` de más de 1 hora. Caddy aplica además
+  `request_body max_size 60MB`, que debe mantenerse por encima de
+  `MAX_REPORT_BYTES`, y `read_body 150s` para cortar cuerpos lentos en el proxy;
+  debe quedar por encima de `REPORT_UPLOAD_TIMEOUT_SECONDS` para que sea la API
+  quien responda 408 (con 120 s, una subida de 50 MB necesita ~3,5 Mbit/s).
+- `GET /api/datasets` solo devuelve `facilities`, `complaints`, `fuelDictionary`,
+  `cases` y `resolutions` (`PUBLIC_DATASET_KEYS`); el resto de datasets se sirve
+  por endpoints con permiso. `GET /api/datasets/imported` exige el permiso
+  Fuentes. Las consultas y descargas de reportes las registra el
   servidor (`Consulta de reporte`, `Descarga de reporte`, también las denegadas).
 - `POST /api/access-events` solo acepta las acciones que registra la interfaz
   (`CLIENT_ACCESS_ACTIONS` en `api/main.py`). Los eventos de inicio y cierre de
