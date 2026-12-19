@@ -255,6 +255,39 @@ presentan datos de rutas, existencias o alertas que no estén en las fuentes.
   reportes. Los contadores de subidas viven en memoria de cada proceso: con varios
   workers de uvicorn (p. ej. `WEB_CONCURRENCY`) los topes efectivos se multiplican
   por el número de workers; las imágenes actuales arrancan uno solo.
+- **Límites del cuerpo por ruta (antes de autenticar).** Las peticiones
+  `POST`/`PUT`/`PATCH` a `/api/*` pasan por un middleware ASGI
+  (`RequestBodyLimitMiddleware` en `api/main.py`) que acota tamaño y duración del
+  cuerpo antes de comprobar la sesión y antes de que FastAPI/Starlette parsee JSON o
+  multipart (que vuelca a disco las partes de más de 1 MB sin tope propio). El tope
+  depende de la ruta, no del `Content-Type` que declare el cliente:
+  - Por defecto (todas las rutas JSON): 1 MB y 30 s (`MAX_JSON_BODY_BYTES`, techo
+    16 MB; `JSON_BODY_TIMEOUT_SECONDS`, techo 600 s).
+  - Las cuatro rutas de documentos y evidencias (auditorías, riesgos detectados,
+    seguimientos de cumplimiento y controles de IA): 12 MB (`MAX_FORM_BODY_BYTES`), y
+    `POST /api/ai-governance/risks` (hasta 5 archivos de 10 MB): 52 MB. Solo con
+    `multipart/form-data`; con otro tipo (urlencoded incluido) se aplica el tope JSON.
+    Plazo `REQUEST_BODY_TIMEOUT_SECONDS` (150 s, siempre al menos
+    `REPORT_UPLOAD_TIMEOUT_SECONDS` + 30 s).
+  - Cuerpo crudo de `POST /api/generated-reports` (único endpoint que lo lee): 60 MB
+    (`MAX_REQUEST_BODY_BYTES`, nunca por debajo de `MAX_REPORT_BYTES` + 2 MB, para que
+    gane el 413 propio del endpoint) y `REQUEST_BODY_TIMEOUT_SECONDS`. El endpoint
+    conserva sus límites (`MAX_REPORT_BYTES`, `REPORT_UPLOAD_TIMEOUT_SECONDS`,
+    413/408/429 con sus mensajes).
+  Si se añade un endpoint con archivos, hay que registrarlo en
+  `SINGLE_FILE_FORM_PATH_PATTERNS` o `MULTI_FILE_FORM_PATHS` (una prueba lo exige).
+  Si `Content-Length` supera el límite se responde 413 sin invocar la aplicación; si
+  el cuerpo llega por bloques se corta con 413 al superarlo, y si el plazo se agota,
+  408 (el mensaje indica los segundos aplicables). Una petición con más de una
+  cabecera `Content-Type` o `Content-Length` recibe 400. Todas estas respuestas, y
+  cualquier respuesta de la aplicación enviada antes de leer el cuerpo declarado
+  (p. ej. un 401), llevan `Connection: close` para que el cliente no pueda seguir
+  enviando bytes por la misma conexión. Además, FastAPI acota los formularios
+  (`form_limits`: 10 archivos, 10 campos, 256 KB por campo de texto).
+  uvicorn (con httptools) no limita el tamaño ni el tiempo de las cabeceras: la API
+  debe exponerse siempre detrás de un proxy que sí lo haga (Caddy en
+  `docker-compose.prod.yml`, el borde de Render en `Dockerfile.render`), nunca con su
+  puerto publicado directamente.
 - `GET /api/datasets` solo devuelve `facilities`, `complaints`, `fuelDictionary`,
   `cases` y `resolutions` (`PUBLIC_DATASET_KEYS`); el resto tiene endpoint propio:
   hidrocarburos exige Dashboard y `GET /api/datasets/operations` (datos
