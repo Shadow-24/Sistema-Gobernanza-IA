@@ -104,17 +104,27 @@ MAX_JSON_BODY_BYTES = _env_positive_int("MAX_JSON_BODY_BYTES", 1024 * 1024, max_
 JSON_BODY_TIMEOUT_SECONDS = _env_positive_int("JSON_BODY_TIMEOUT_SECONDS", 30, max_value=600)
 # Único endpoint que lee un cuerpo crudo (`request.stream()`); el resto son JSON o formularios.
 RAW_BODY_PATHS = frozenset({"/api/generated-reports"})
-# Formularios (multipart/urlencoded) de un solo archivo: MAX_AI_EVIDENCE_BYTES (10 MB) + sobrecarga.
-MAX_FORM_BODY_BYTES = min(
-    _env_positive_int("MAX_FORM_BODY_BYTES", MAX_AI_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES, max_value=1024 * 1024 * 1024),
-    MAX_REQUEST_BODY_BYTES,
+# Rutas que reciben formularios con archivos. La clasificación es solo por ruta (no por Content-Type):
+# así una ruta JSON no obtiene el tope de formularios declarándose multipart/urlencoded. Una prueba
+# comprueba que toda ruta con `UploadFile` aparece aquí.
+SINGLE_FILE_FORM_PATH_PATTERNS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"^/api/audits/[^/]+/documents$",
+        r"^/api/detected-risks/[^/]+/documents$",
+        r"^/api/compliance/followups/[^/]+/[^/]+/documents$",
+        r"^/api/ai-governance/controls/[^/]+/evidence$",
+    )
+)
+# Formularios de un solo archivo: MAX_AI_EVIDENCE_BYTES (10 MB) + sobrecarga.
+MAX_FORM_BODY_BYTES = _env_positive_int(
+    "MAX_FORM_BODY_BYTES", MAX_AI_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES, max_value=1024 * 1024 * 1024,
 )
 # Único endpoint multiarchivo (hasta MAX_AI_RISK_EVIDENCE_FILES de 10 MB c/u): su tope se deriva para
 # no rechazar una solicitud válida que la interfaz sí permite (5 x 10 MB = 50 MB).
 MULTI_FILE_FORM_PATHS = frozenset({"/api/ai-governance/risks"})
-MAX_MULTI_FILE_FORM_BODY_BYTES = min(
-    max(MAX_FORM_BODY_BYTES, MAX_AI_RISK_EVIDENCE_FILES * MAX_AI_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES),
-    MAX_REQUEST_BODY_BYTES,
+MAX_MULTI_FILE_FORM_BODY_BYTES = max(
+    MAX_FORM_BODY_BYTES, MAX_AI_RISK_EVIDENCE_FILES * MAX_AI_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES,
 )
 _requested_body_timeout = _env_positive_int("REQUEST_BODY_TIMEOUT_SECONDS", 150, max_value=3600)
 # Debe superar el plazo de reportes para que su propio 408 (con su mensaje) llegue primero.
@@ -130,7 +140,6 @@ if REQUEST_BODY_TIMEOUT_SECONDS != _requested_body_timeout:
         _requested_body_timeout, REQUEST_BODY_TIMEOUT_SECONDS,
     )
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
-_FORM_CONTENT_TYPES = frozenset({"multipart/form-data", "application/x-www-form-urlencoded"})
 
 
 class _RequestBodyLimitError(Exception):
@@ -157,14 +166,16 @@ class RequestBodyLimitMiddleware:
         self.app = app
 
     @staticmethod
-    def _limits_for(path: str, content_type: str) -> tuple[int, float]:
-        """Devuelve (tope de bytes, plazo en segundos) según el tipo de ruta y de contenido."""
-        content_type = content_type.split(";", 1)[0].strip().lower()
-        # Los formularios se comprueban primero: un multipart enviado a una ruta de cuerpo crudo
-        # sigue recibiendo el límite de formularios.
-        if content_type in _FORM_CONTENT_TYPES:
-            if path in MULTI_FILE_FORM_PATHS:
-                return MAX_MULTI_FILE_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
+    def _limits_for(path: str) -> tuple[int, float]:
+        """Devuelve (tope de bytes, plazo en segundos) según la ruta, nunca según el Content-Type.
+
+        Las rutas de formulario solo procesan multipart/urlencoded (con otro tipo, Starlette no lee el
+        cuerpo y FastAPI responde 422) y la de reportes rechaza los tipos no admitidos con 415, así que
+        ignorar el Content-Type no rechaza nada legítimo y evita que se elija el tope con él.
+        """
+        if path in MULTI_FILE_FORM_PATHS:
+            return MAX_MULTI_FILE_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
+        if any(pattern.match(path) for pattern in SINGLE_FILE_FORM_PATH_PATTERNS):
             return MAX_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
         if path in RAW_BODY_PATHS:
             return MAX_REQUEST_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
@@ -185,8 +196,8 @@ class RequestBodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # Se leen como lista: `dict()` se quedaría con la última cabecera repetida y Starlette usa la
-        # primera, lo que permitiría presentar un tipo de contenido al middleware y otro a la app.
+        # Se leen como lista y se rechazan las repetidas: `dict()` se quedaría con la última y Starlette
+        # usa la primera, así que el middleware y la app podrían interpretar la petición de forma distinta.
         raw_headers = scope["headers"]
         content_types = [value for name, value in raw_headers if name == b"content-type"]
         lengths = [value for name, value in raw_headers if name == b"content-length"]
@@ -195,7 +206,7 @@ class RequestBodyLimitMiddleware:
                 400, "La petición no puede repetir las cabeceras Content-Type o Content-Length.",
             ))
             return
-        limit, timeout = self._limits_for(scope["path"], content_types[0].decode("latin-1") if content_types else "")
+        limit, timeout = self._limits_for(scope["path"])
         declared = lengths[0] if lengths else b""
         if declared.isdigit() and int(declared) > limit:
             await self._respond(send, self._too_large(limit))
