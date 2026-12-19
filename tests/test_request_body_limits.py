@@ -132,7 +132,6 @@ class DeclaredLengthTests(BodyLimitTestCase):
             api_main.MAX_AI_RISK_EVIDENCE_FILES * api_main.MAX_AI_EVIDENCE_BYTES,
         )
         self.assertLess(api_main.MAX_FORM_BODY_BYTES, api_main.MAX_MULTI_FILE_FORM_BODY_BYTES)
-        self.assertLessEqual(api_main.MAX_MULTI_FILE_FORM_BODY_BYTES, api_main.MAX_REQUEST_BODY_BYTES)
         limits_for = api_main.RequestBodyLimitMiddleware._limits_for
         self.assertEqual(limits_for("/api/ai-governance/risks", MULTIPART)[0], api_main.MAX_MULTI_FILE_FORM_BODY_BYTES)
         self.assertEqual(limits_for("/api/audits/a1/documents", MULTIPART)[0], api_main.MAX_FORM_BODY_BYTES)
@@ -259,13 +258,17 @@ class PassThroughTests(BodyLimitTestCase):
         self.assertNotEqual(result.status, 413)
 
     def test_form_limits_are_configured(self) -> None:
-        self.assertEqual(api_main.app.router.form_limits["max_files"], 20)
+        self.assertEqual(
+            api_main.app.router.form_limits, {"max_files": 10, "max_fields": 10, "max_part_size": 256 * 1024},
+        )
 
 
 class ReportUploadTests(BodyLimitTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.limits(MAX_REPORT_BYTES=100, MAX_REQUEST_BODY_BYTES=1000, MAX_JSON_BODY_BYTES=1000, MAX_FORM_BODY_BYTES=50)
+        self.limits(MAX_REPORT_BYTES=100, MAX_REQUEST_BODY_BYTES=1000, MAX_JSON_BODY_BYTES=50, MAX_FORM_BODY_BYTES=50)
+        # JSON (50) < MAX_REPORT_BYTES (100) < tope crudo (1000): si RAW_BODY_PATHS dejara de incluir la ruta
+        # de reportes, los tests de esta clase fallarían (cortaría el middleware a 50 en vez del endpoint).
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         patcher = patch.object(database, "REPORTS_PATH", Path(tmp.name))

@@ -64,46 +64,58 @@ def stub(*args, **kwargs) -> Result:
 
 
 class ContentTypeLimitTests(BodyLimitTestCase):
-    FORM_TYPES = [
+    FORM_PATH = "/api/audits/a1/documents"
+    MULTIPART_TYPES = [
         MULTIPART,
         "Multipart/Form-Data; boundary=abc",
         "MULTIPART/FORM-DATA;boundary=abc",
         "multipart/form-data ;   boundary=abc",
         "  multipart/form-data  ; boundary=abc",
         "multipart/form-data",
-        "application/x-www-form-urlencoded",
-        "Application/X-WWW-Form-Urlencoded; charset=UTF-8",
     ]
     GENERAL_TYPES = [
         "application/json", "application/json; charset=utf-8", "application/pdf",
         "text/plain", "multipart/mixed; boundary=abc", "multipart/form-datax", "",
+        "application/x-www-form-urlencoded",
+        "Application/X-WWW-Form-Urlencoded; charset=UTF-8",
     ]
 
     def setUp(self) -> None:
         super().setUp()
         self.limits(MAX_FORM_BODY_BYTES=100, MAX_REQUEST_BODY_BYTES=1000, MAX_JSON_BODY_BYTES=1000, MAX_MULTI_FILE_FORM_BODY_BYTES=500)
 
-    def test_form_content_type_variants_use_the_form_limit(self) -> None:
-        for content_type in self.FORM_TYPES:
+    def test_multipart_variants_use_the_form_limit_on_a_form_route(self) -> None:
+        for content_type in self.MULTIPART_TYPES:
             with self.subTest(content_type=content_type):
-                self.assertEqual(stub("/api/x", [b"x" * 100], content_type).status, 200)
-                over = stub("/api/x", [b"x" * 101], content_type)
+                self.assertEqual(stub(self.FORM_PATH, [b"x" * 100], content_type).status, 200)
+                over = stub(self.FORM_PATH, [b"x" * 101], content_type)
                 self.assertEqual(over.status, 413)
                 self.assertIn("100 bytes", json.loads(over.body)["detail"])
 
-    def test_other_content_types_use_the_general_limit(self) -> None:
+    def test_multipart_on_a_non_form_route_uses_the_json_limit(self) -> None:
+        # El tope depende de la ruta: multipart a una ruta JSON no obtiene el tope de formularios.
+        self.limits(MAX_JSON_BODY_BYTES=300)
+        for content_type in self.MULTIPART_TYPES:
+            with self.subTest(content_type=content_type):
+                self.assertEqual(stub("/api/x", [b"x" * 300], content_type).status, 200)
+                self.assertEqual(stub("/api/x", [b"x" * 301], content_type).status, 413)
+
+    def test_other_content_types_use_the_general_limit_on_a_form_route(self) -> None:
+        # Incluye urlencoded, que Starlette guarda entero en memoria: recibe el tope JSON, no el de formularios.
         for content_type in self.GENERAL_TYPES:
             with self.subTest(content_type=content_type):
-                self.assertEqual(stub("/api/x", [b"x" * 900], content_type).status, 200)
-                self.assertEqual(stub("/api/x", [b"x" * 1001], content_type).status, 413)
+                self.assertEqual(stub(self.FORM_PATH, [b"x" * 900], content_type).status, 200)
+                self.assertEqual(stub(self.FORM_PATH, [b"x" * 1001], content_type).status, 413)
 
     def test_missing_content_type_uses_the_general_limit(self) -> None:
-        self.assertEqual(stub("/api/x", [b"x" * 900], None).status, 200)
-        self.assertEqual(stub("/api/x", [b"x" * 1001], None).status, 413)
+        self.assertEqual(stub(self.FORM_PATH, [b"x" * 900], None).status, 200)
+        self.assertEqual(stub(self.FORM_PATH, [b"x" * 1001], None).status, 413)
 
     def test_declared_length_uses_the_same_per_type_limit(self) -> None:
-        self.assertEqual(stub("/api/x", [b"x"], "Multipart/Form-Data; boundary=a", declared="101").status, 413)
-        self.assertEqual(stub("/api/x", [b"x"], "application/pdf", declared="101").status, 200)
+        self.assertEqual(stub(self.FORM_PATH, [b"x"], "Multipart/Form-Data; boundary=a", declared="101").status, 413)
+        self.assertEqual(stub(self.FORM_PATH, [b"x"], "application/pdf", declared="101").status, 200)
+        self.assertEqual(stub(self.FORM_PATH, [b"x"], "application/x-www-form-urlencoded", declared="101").status, 200)
+        self.assertEqual(stub(self.FORM_PATH, [b"x"], "application/x-www-form-urlencoded", declared="1001").status, 413)
 
     def test_put_and_patch_are_limited_too(self) -> None:
         for method in ("PUT", "PATCH"):
@@ -230,6 +242,8 @@ class MultiFileEndpointTests(BodyLimitTestCase):
         self.assertEqual(stub("/api/ai-governance/risks", [b"x" * 6_000], "application/json").status, 200)
 
     def test_multi_path_is_exact_match(self) -> None:
+        # Con barra final ya no es la ruta multiarchivo: recibe el tope JSON aunque sea multipart.
+        self.limits(MAX_JSON_BODY_BYTES=2_000)
         self.assertEqual(stub("/api/ai-governance/risks/", [b"x" * 3_000], MULTIPART).status, 413)
         self.assertEqual(stub("/api/ai-governance/risks", [b"x" * 3_000], MULTIPART).status, 200)
 
@@ -381,8 +395,9 @@ class ConfigClampingTests(unittest.TestCase):
         raw_limit = 5_000_000 + Middleware_overhead
         self.assertEqual(values["MAX_REQUEST_BODY_BYTES"], raw_limit)
         self.assertGreater(values["MAX_REQUEST_BODY_BYTES"], values["MAX_REPORT_BYTES"])
-        self.assertLessEqual(values["MAX_FORM_BODY_BYTES"], raw_limit)
-        self.assertLessEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], raw_limit)
+        # Los topes de formularios ya no se recortan por el tope crudo (que solo rige para reportes).
+        self.assertEqual(values["MAX_FORM_BODY_BYTES"], 12 * 1024 * 1024)
+        self.assertEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], 5 * 10 * 1024 * 1024 + 2 * 1024 * 1024)
         self.assertIn("MAX_REQUEST_BODY_BYTES", log)
         self.assertIn("1000", log)
 
@@ -430,13 +445,18 @@ class ConfigClampingTests(unittest.TestCase):
         values, _ = self.run_main({"MAX_JSON_BODY_BYTES": str(10 ** 10), "JSON_BODY_TIMEOUT_SECONDS": "99999"}, fields)
         self.assertEqual(values, {"MAX_JSON_BODY_BYTES": 16 * 1024 * 1024, "JSON_BODY_TIMEOUT_SECONDS": 600})
 
-    def test_form_limit_never_exceeds_global_and_multi_never_below_form(self) -> None:
+    def test_form_limits_are_independent_of_the_raw_limit_and_multi_never_below_form(self) -> None:
         env = {"MAX_REPORT_BYTES": "1000", "MAX_REQUEST_BODY_BYTES": "2000", "MAX_FORM_BODY_BYTES": "999999"}
         values, _ = self.run_main(env, self.FIELDS)
         raw_limit = 1000 + Middleware_overhead  # el tope crudo sube a MAX_REPORT_BYTES + sobrecarga
         self.assertEqual(values["MAX_REQUEST_BODY_BYTES"], raw_limit)
         self.assertEqual(values["MAX_FORM_BODY_BYTES"], 999_999)
-        self.assertEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], raw_limit)
+        self.assertEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], 5 * 10 * 1024 * 1024 + 2 * 1024 * 1024)
+        self.assertGreaterEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], values["MAX_FORM_BODY_BYTES"])
+        env = {"MAX_FORM_BODY_BYTES": str(100 * 1024 * 1024)}
+        values, _ = self.run_main(env, self.FIELDS)
+        self.assertEqual(values["MAX_FORM_BODY_BYTES"], 100 * 1024 * 1024)
+        self.assertEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], 100 * 1024 * 1024)
 
 
 async def raw_asgi(
@@ -517,8 +537,26 @@ class JsonLimitTests(BodyLimitTestCase):
         self.assertEqual(limits_for("/api/x", ""), json_limit)
         self.assertEqual(limits_for("/api/generated-reports", "application/pdf"), (api_main.MAX_REQUEST_BODY_BYTES, form_timeout))
         self.assertEqual(limits_for("/api/generated-reports/", "application/pdf"), json_limit)
-        self.assertEqual(limits_for("/api/generated-reports", MULTIPART), (api_main.MAX_FORM_BODY_BYTES, form_timeout))
-        self.assertEqual(limits_for("/api/x", MULTIPART), (api_main.MAX_FORM_BODY_BYTES, form_timeout))
+        # La ruta de reportes conserva el tope crudo sea cual sea el Content-Type (multipart: 415 en el endpoint).
+        raw = (api_main.MAX_REQUEST_BODY_BYTES, form_timeout)
+        for content_type in (MULTIPART, "application/x-www-form-urlencoded", "application/json", ""):
+            self.assertEqual(limits_for("/api/generated-reports", content_type), raw)
+        # Multipart fuera de las rutas de formulario registradas: tope y plazo JSON.
+        self.assertEqual(limits_for("/api/x", MULTIPART), json_limit)
+        self.assertEqual(limits_for("/api/auth/login", MULTIPART), json_limit)
+        # Rutas de formulario: solo multipart (sin distinguir mayúsculas, parámetros ni espacios) sube el tope.
+        multi = (api_main.MAX_MULTI_FILE_FORM_BODY_BYTES, form_timeout)
+        single = (api_main.MAX_FORM_BODY_BYTES, form_timeout)
+        for content_type in ("multipart/form-data", " Multipart/Form-Data ; boundary=a", MULTIPART):
+            self.assertEqual(limits_for("/api/ai-governance/risks", content_type), multi)
+            self.assertEqual(limits_for("/api/audits/a1/documents", content_type), single)
+            self.assertEqual(limits_for("/api/detected-risks/r1/documents", content_type), single)
+            self.assertEqual(limits_for("/api/compliance/followups/alert/9/documents", content_type), single)
+            self.assertEqual(limits_for("/api/ai-governance/controls/c1/evidence", content_type), single)
+        for content_type in ("application/x-www-form-urlencoded", "application/json", "multipart/mixed", ""):
+            for path in ("/api/ai-governance/risks", "/api/audits/a1/documents", "/api/ai-governance/controls/c1/evidence"):
+                self.assertEqual(limits_for(path, content_type), json_limit)
+        self.assertEqual(limits_for("/api/ai-governance/risks"), json_limit)  # sin tipo declarado
 
 
 class ReportRawBodyTests(BodyLimitTestCase):
@@ -535,14 +573,21 @@ class ReportRawBodyTests(BodyLimitTestCase):
         self.assertEqual(result.status, 413)
         self.assertIn("El reporte supera el tamaño máximo", json.loads(result.body)["detail"])
 
-    def test_multipart_sent_to_the_report_path_gets_the_form_limit(self) -> None:
-        # Límite de formularios 50 B < 500 B < límite crudo 1000 B: por ser multipart se corta en 50.
-        body = b"x" * 500
-        result = self.run_post(
-            "/api/generated-reports", [body], MULTIPART, declared=len(body), query=REPORT_QUERY_FOR_TESTS,
-        )
-        self.assertEqual(result.status, 413)
-        self.assertIn("50 bytes", json.loads(result.body)["detail"])
+    def test_report_path_keeps_the_raw_limit_whatever_the_content_type(self) -> None:
+        # JSON 50 B = formularios 50 B < 500 B < límite crudo 1000 B: el middleware no corta a 50 ni con
+        # multipart ni con urlencoded; el endpoint rechaza el tipo con 415. Por encima de 1000 B corta el middleware.
+        for content_type in (MULTIPART, "application/x-www-form-urlencoded", "application/json"):
+            with self.subTest(content_type=content_type):
+                body = b"x" * 500
+                result = self.run_post(
+                    "/api/generated-reports", [body], content_type, declared=len(body), query=REPORT_QUERY_FOR_TESTS,
+                )
+                self.assertEqual(result.status, 415)
+                over = self.run_post(
+                    "/api/generated-reports", [b"x" * 1500], content_type, declared=1500, query=REPORT_QUERY_FOR_TESTS,
+                )
+                self.assertEqual(over.status, 413)
+                self.assertIn("1000 bytes", json.loads(over.body)["detail"])
 
     def test_raw_body_paths_only_include_the_report_endpoint(self) -> None:
         self.assertEqual(api_main.RAW_BODY_PATHS, frozenset({"/api/generated-reports"}))
