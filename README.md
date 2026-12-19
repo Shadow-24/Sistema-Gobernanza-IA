@@ -232,6 +232,47 @@ presentan datos de rutas, existencias o alertas que no estén en las fuentes.
   comprueban el rol, el permiso `reportes` y el permiso del módulo del tipo de
   reporte (`REPORT_PERMISSION_BY_TYPE` en `api/access_policy.py`), y se
   registra un único evento "Generación de reporte".
+- Cada usuario solo lista y descarga los reportes de los tipos que su rol puede
+  generar y de cuyos módulos tiene permiso (la misma matriz de
+  `api/access_policy.py`). Los reportes del historial anterior con un tipo
+  desconocido solo los ve el Supervisor de Cumplimiento.
+- `MAX_REPORT_BYTES` (opcional, por defecto 50 MB) limita el tamaño de cada
+  reporte que el navegador sube a `POST /api/generated-reports`; si se supera,
+  la API responde HTTP 413. El cuerpo se escribe por bloques en un archivo
+  temporal (`.{id}.part`) que se borra en cualquier fallo, sin cargarlo entero
+  en memoria. `MAX_CONCURRENT_REPORT_UPLOADS` (por defecto 4) limita las subidas
+  simultáneas; al superarlo la API responde 429 con `Retry-After: 5`.
+  `MAX_REPORT_UPLOADS_PER_USER` (por defecto 1) limita las subidas simultáneas de
+  un mismo usuario (429 con otro mensaje, también con `Retry-After: 5`), y
+  `REPORT_UPLOAD_TIMEOUT_SECONDS` (por defecto 120) es el plazo total para leer el
+  cuerpo: si se agota, la API responde 408, borra el `.part` y libera las plazas.
+  Al arrancar se eliminan los `.*.part` de más de 1 hora. Caddy aplica además
+  `request_body max_size 60MB`, que debe mantenerse por encima de
+  `MAX_REPORT_BYTES`, y `read_body 150s` para cortar cuerpos lentos en el proxy;
+  debe quedar por encima de `REPORT_UPLOAD_TIMEOUT_SECONDS` para que sea la API
+  quien responda 408 (con 120 s, una subida de 50 MB necesita ~3,5 Mbit/s).
+  `read_body` se aplica a todas las peticiones que pasan por Caddy, no solo a los
+  reportes. Los contadores de subidas viven en memoria de cada proceso: con varios
+  workers de uvicorn (p. ej. `WEB_CONCURRENCY`) los topes efectivos se multiplican
+  por el número de workers; las imágenes actuales arrancan uno solo.
+- `GET /api/datasets` solo devuelve `facilities`, `complaints`, `fuelDictionary`,
+  `cases` y `resolutions` (`PUBLIC_DATASET_KEYS`); el resto tiene endpoint propio:
+  hidrocarburos exige Dashboard y `GET /api/datasets/operations` (datos
+  operativos sectoriales agregados, usados por Dashboard y Riesgos) solo exige
+  sesión. `GET /api/datasets/imported` exige el permiso
+  Fuentes. Las consultas y descargas de reportes las registra el
+  servidor (`Consulta de reporte`, `Descarga de reporte`, también las denegadas).
+- `POST /api/access-events` solo acepta las acciones que registra la interfaz
+  (`CLIENT_ACCESS_ACTIONS` en `api/main.py`) y rechaza en `resource` los
+  caracteres de control e invisibles (marcas bidi, ancho cero). Los eventos de inicio y cierre de
+  sesión, generación de reportes o consulta de fuentes los escribe el servidor.
+- Los archivos de `public/imports` no se publican como estáticos: los
+  originales solo se obtienen por `/api/source-files/{nombre}` (sesión y permiso
+  Fuentes) y los datos derivados por `/api/datasets/*`. Solo `public/pdfjs`
+  (fuentes de PDF.js) se copia al build. El servidor de desarrollo de Vite
+  también los bloquea (HTTP 403 en `/public/imports/...`, incluida la ruta
+  `/@fs/`) mediante `server.fs.deny` y una regla en el plugin
+  `servePublicAssets` de `vite.config.ts`.
 
 En producción, configura un proxy inverso que dirija las rutas `/api/*` al
 servicio Python; el proxy de Vite solo aplica durante el desarrollo.
@@ -285,4 +326,3 @@ Agrega como variables de entorno `DATABASE_URL` (la **Internal Database URL** de
 la instancia PostgreSQL de Render), `SEED_ADMIN_USERNAME`,
 `SEED_ADMIN_PASSWORD`, `SEED_ADMIN_NAME` y, opcionalmente, `EIA_API_KEY`.
 No copies una URL pública de PostgreSQL ni publiques sus credenciales.
-  

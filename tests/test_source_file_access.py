@@ -168,6 +168,120 @@ class HydrocarbonDataEndpointTests(ApiTestCase):
                 self.assertTrue(response.json()["supervision"])
 
 
+class DatasetsWhitelistTests(ApiTestCase):
+    def test_only_whitelisted_datasets_are_returned(self) -> None:
+        stored = {key: {"rows": [key], "sourceFiles": [], "updatedAt": "x"} for key in (
+            "facilities", "complaints", "fuelDictionary", "cases", "resolutions",
+            "hydrocarbonData", "operationalData", "registryData", "environmentalData", "priceObservations",
+        )}
+        with patch.object(database, "load_datasets", return_value=stored):
+            response = self.client.get("/api/datasets")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.json()), set(api_main.PUBLIC_DATASET_KEYS))
+        self.assertEqual(response.json()["cases"], ["cases"])
+
+    def test_missing_keys_are_omitted(self) -> None:
+        stored = {"cases": {"rows": [1]}, "hydrocarbonData": {"rows": {}}}
+        with patch.object(database, "load_datasets", return_value=stored):
+            self.assertEqual(self.client.get("/api/datasets").json(), {"cases": [1]})
+
+    def test_whitelist_matches_the_importer_dataset_files(self) -> None:
+        self.assertEqual(set(api_main.PUBLIC_DATASET_KEYS), set(database.DATASET_FILES))
+
+
+class ImportedDatasetsAccessTests(ApiTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = patch.object(database, "load_imported_data", return_value={"registryData": {"a": 1}})
+        self.load_imported = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_requires_fuentes_permission(self) -> None:
+        self.current_user = without(policy.ANALISTA, "fuentes")
+        response = self.client.get("/api/datasets/imported")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["detail"], SOURCE_FILES_DENIED)
+        self.load_imported.assert_not_called()
+
+    def test_returns_data_with_fuentes_permission(self) -> None:
+        response = self.client.get("/api/datasets/imported")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["registries"], {"a": 1})
+
+
+class DatasetsWhitelistEdgeCaseTests(ApiTestCase):
+    SENSITIVE = ("hydrocarbonData", "operationalData", "registryData", "environmentalData", "priceObservations")
+
+    def test_sensitive_datasets_never_leak_even_when_stored(self) -> None:
+        stored = {key: {"rows": [{"secret": key}]} for key in self.SENSITIVE}
+        stored["cases"] = {"rows": [1]}
+        with patch.object(database, "load_datasets", return_value=stored):
+            response = self.client.get("/api/datasets")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"cases": [1]})
+        for key in self.SENSITIVE:
+            self.assertNotIn(key, response.json())
+            self.assertNotIn(key, response.text)
+
+    def test_only_sensitive_datasets_stored_returns_empty_object(self) -> None:
+        stored = {key: {"rows": [1]} for key in self.SENSITIVE}
+        with patch.object(database, "load_datasets", return_value=stored):
+            self.assertEqual(self.client.get("/api/datasets").json(), {})
+
+    def test_whitelist_never_includes_a_sensitive_key(self) -> None:
+        self.assertFalse(set(self.SENSITIVE) & set(api_main.PUBLIC_DATASET_KEYS))
+
+    def test_requires_authentication(self) -> None:
+        api_main.app.dependency_overrides.clear()
+        with patch.object(database, "load_datasets") as load:
+            self.assertEqual(self.client.get("/api/datasets").status_code, 401)
+        load.assert_not_called()
+
+    def test_database_failure_returns_503(self) -> None:
+        with patch.object(database, "load_datasets", side_effect=RuntimeError("db")):
+            with self.assertLogs(api_main.logger, level="ERROR"):
+                self.assertEqual(self.client.get("/api/datasets").status_code, 503)
+
+
+class ImportedDatasetsAuthEdgeCaseTests(ApiTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = patch.object(database, "load_imported_data", return_value={"registryData": {"a": 1}})
+        self.load_imported = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_unauthenticated_gets_401(self) -> None:
+        api_main.app.dependency_overrides.clear()
+        response = self.client.get("/api/datasets/imported")
+        self.assertEqual(response.status_code, 401)
+        self.load_imported.assert_not_called()
+
+    def test_every_role_without_fuentes_is_denied_and_with_fuentes_allowed(self) -> None:
+        for role in policy.ROLES:
+            with self.subTest(role=role, fuentes=False):
+                self.current_user = without(role, "fuentes")
+                self.assertEqual(self.client.get("/api/datasets/imported").status_code, 403)
+            if "fuentes" in policy.PERMISSIONS_BY_ROLE[role]:
+                with self.subTest(role=role, fuentes=True):
+                    self.current_user = user(role)
+                    self.assertEqual(self.client.get("/api/datasets/imported").status_code, 200)
+        self.load_imported.assert_called()
+
+    def test_granted_fuentes_permission_overrides_role_default(self) -> None:
+        self.current_user = user(policy.ANALISTA, ["fuentes"])
+        self.assertEqual(self.client.get("/api/datasets/imported").status_code, 200)
+
+    def test_hydrocarbons_still_requires_dashboard_not_fuentes(self) -> None:
+        stored = {"hydrocarbonData": {"rows": HYDROCARBON_ROWS}}
+        with patch.object(database, "load_datasets", return_value=stored):
+            self.current_user = user(policy.ANALISTA, ["fuentes"])
+            self.assertEqual(self.client.get("/api/datasets/hydrocarbons").status_code, 403)
+            self.current_user = user(policy.ANALISTA, ["dashboard"])
+            self.assertEqual(self.client.get("/api/datasets/hydrocarbons").status_code, 200)
+            api_main.app.dependency_overrides.clear()
+            self.assertEqual(self.client.get("/api/datasets/hydrocarbons").status_code, 401)
+
+
 class HydrocarbonShapeTests(unittest.TestCase):
     """Lo que guarda la importación coincide con el tipo `HydrocarbonData` del frontend."""
 

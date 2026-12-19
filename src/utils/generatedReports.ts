@@ -23,6 +23,9 @@ export type GeneratedReport = {
 
 const REPORTS_API = "/api/generated-reports";
 
+// Refleja el valor por defecto de la API (50 MB); el servidor aplica el límite configurado.
+export const MAX_REPORT_BYTES = 50 * 1024 * 1024;
+
 export async function listGeneratedReports(): Promise<GeneratedReport[]> {
   return apiRequest<GeneratedReport[]>(REPORTS_API);
 }
@@ -31,6 +34,9 @@ export async function saveGeneratedReport(
   blob: Blob,
   report: { nombre: string; tipo: GeneratedReportType; periodo: string; usuario?: string; rol: string; secciones: string[] },
 ): Promise<GeneratedReport> {
+  if (blob.size > MAX_REPORT_BYTES) {
+    throw new ApiError(`El reporte supera el tamaño máximo de ${MAX_REPORT_BYTES / (1024 * 1024)} MB.`, 413);
+  }
   const query = new URLSearchParams({
     nombre: report.nombre,
     tipo: report.tipo,

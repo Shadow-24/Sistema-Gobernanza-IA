@@ -95,6 +95,35 @@ def has_any_permission(user: dict[str, Any], permissions: set[str] | frozenset[s
     return bool(set(permissions).intersection(user["permissions"]))
 
 
+KNOWN_REPORT_TYPES = frozenset(REPORT_PERMISSION_BY_TYPE)
+
+
+def can_access_report_type(user: dict[str, Any], report_type: str) -> bool:
+    """Si el usuario puede generar, listar o descargar reportes de `report_type`.
+
+    Exige el permiso `reportes`, que el tipo esté permitido para su rol y el permiso del
+    módulo del reporte. Los tipos desconocidos (p. ej. el historial heredado) solo los ve
+    quien puede supervisar.
+    """
+    if report_type not in KNOWN_REPORT_TYPES:
+        return can_access_unknown_report_types(user)
+    return (
+        has_permission(user, "reportes")
+        and report_type in REPORT_TYPES_BY_ROLE.get(user["role"], [])
+        and has_permission(user, REPORT_PERMISSION_BY_TYPE[report_type])
+    )
+
+
+def can_access_unknown_report_types(user: dict[str, Any]) -> bool:
+    """Reportes de tipo desconocido (historial heredado): solo supervisión con permiso de reportes."""
+    return has_permission(user, "reportes") and is_allowed(user, "supervise")
+
+
+def accessible_report_types(user: dict[str, Any]) -> list[str]:
+    """Tipos de reporte conocidos que el usuario puede consultar."""
+    return sorted(t for t in KNOWN_REPORT_TYPES if can_access_report_type(user, t))
+
+
 def is_allowed(user: dict[str, Any], action: str) -> bool:
     rule = ACTION_RULES[action]
     if rule.roles is not None and user["role"] not in rule.roles:

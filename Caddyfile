@@ -1,10 +1,24 @@
 {
 	# Caddy solicita y renueva los certificados HTTPS. Configura ACME_EMAIL en .env.production.
 	email {$ACME_EMAIL}
+
+	# Acota en el proxy las subidas con cuerpo lento. Debe quedar por encima de
+	# REPORT_UPLOAD_TIMEOUT_SECONDS (120 s por defecto) para que sea la API quien responda 408 con su mensaje.
+	servers {
+		timeouts {
+			read_body 150s
+		}
+	}
 }
 
 {$APP_DOMAIN} {
 	encode zstd gzip
+
+	# Debe ser >= MAX_REPORT_BYTES (50 MB por defecto). La API aplica el límite preciso;
+	# Caddy solo corta antes las subidas desproporcionadas.
+	request_body {
+		max_size 60MB
+	}
 
 	@api path /api/* /docs /openapi.json
 	reverse_proxy @api api:8000

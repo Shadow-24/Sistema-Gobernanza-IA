@@ -10,6 +10,7 @@ import { canGenerateReportWithPermissions, canGenerateReportWithSections } from 
 import { UserStoryRefs } from "./UserStoryRefs";
 import { useAuth, type UserRole } from "../AuthContext";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
+import { ApiError } from "../apiClient";
 
 function Card({ children, className = "" }: { children: React.ReactNode; className?: string }) {
   return <div className={`bg-white rounded ${className}`} style={{ border: "1px solid var(--cs-e1dfdd)" }}>{children}</div>;
@@ -336,6 +337,10 @@ export function ReportsModule() {
         setConfigurationReportType(null);
         return;
       }
+      if (error instanceof ApiError && [408, 413, 429].includes(error.status)) {
+        toast.error(error.message);
+        return;
+      }
       toast.error("Error al generar o guardar el reporte configurado");
     } finally {
       setLoadingReport(null);
@@ -355,7 +360,7 @@ export function ReportsModule() {
       setPreviewHtml(htmlContent);
       setPreviewPeriod(formatPeriodLabel(configuration.startDate, configuration.endDate));
       setPreviewReportType(configuration.reportType);
-      recordAccess("Consulta de reporte", `Vista previa web · ${configuration.reportType} · ${formatPeriodLabel(configuration.startDate, configuration.endDate)}`, "Permitido", user.username, user.role);
+      recordAccess("Vista previa web de reporte", `${configuration.reportType} · ${formatPeriodLabel(configuration.startDate, configuration.endDate)}`, "Permitido", user.username, user.role);
     } catch (error) {
       console.error("Error generating configured report preview:", error);
       toast.error("Error al generar la vista previa web");
@@ -373,7 +378,6 @@ export function ReportsModule() {
   };
 
   const handleHistoryDetails = async (report: GeneratedReport) => {
-    recordAccess("Consulta de reporte", report.nombre);
     try {
       const blob = await getGeneratedReportBlob(report);
       setHistoryPreview({ report, blob });
@@ -386,7 +390,6 @@ export function ReportsModule() {
   const handleHistoryDownload = async (report: GeneratedReport) => {
     try {
       await downloadGeneratedReport(report);
-      recordAccess("Descarga de reporte", report.nombre);
       toast.success("Descarga del reporte generado iniciada");
     } catch (error) {
       console.error("No se pudo descargar el reporte:", error);

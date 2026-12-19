@@ -16,10 +16,13 @@ from contextlib import asynccontextmanager
 from typing import Any, Literal
 from urllib.parse import quote
 
+import anyio
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from psycopg.types.json import Jsonb
 
 from api import access_policy, database, demand_model, risk_model
@@ -315,10 +318,41 @@ class UserUpdateRequest(BaseModel):
     password: str | None = Field(default=None, min_length=12, max_length=1024)
 
 
+# Acciones que el navegador puede registrar por sí mismo. Las demás (inicio/cierre de sesión,
+# generación de reportes, consultas de fuentes, cambios de perfil...) solo las escribe el servidor,
+# para que un usuario no pueda fabricar entradas que parezcan del sistema en el log de solo anexión.
+# Debe coincidir con CLIENT_ACCESS_ACTIONS en src/app/AuthContext.tsx (un test lo verifica).
+CLIENT_ACCESS_ACTIONS = (
+    "Acceso a módulo",
+    "Intento de generación de reporte",
+    "Intento de vista previa de reporte",
+    "Vista previa web de reporte",
+)
+ClientAccessAction = Literal[CLIENT_ACCESS_ACTIONS]  # type: ignore[valid-type]
+
+
+# Controles C0/C1 y caracteres invisibles que pueden alterar cómo se muestra el texto:
+# ancho cero y marcas de dirección (U+200B-200F), separadores de línea/párrafo (U+2028-2029),
+# incrustaciones y anulaciones bidi (U+202A-202E), aislamientos bidi (U+2066-2069) y BOM (U+FEFF).
+_CONTROL_CHARS = re.compile(r"[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
+
+
 class AccessEventRequest(BaseModel):
-    action: str = Field(min_length=1, max_length=200)
+    action: ClientAccessAction
     resource: str = Field(min_length=1, max_length=500)
     result: Literal["Permitido", "Denegado"] = "Permitido"
+
+    @field_validator("resource")
+    @classmethod
+    def _clean_resource(cls, value: str) -> str:
+        # Sin caracteres de control (saltos de línea, tabuladores...) ni invisibles (bidi, ancho
+        # cero) para que nadie pueda forjar líneas falsas o texto engañoso en el log. El separador " · " del frontend es legítimo y se conserva.
+        if _CONTROL_CHARS.search(value):
+            raise ValueError("El recurso no puede contener caracteres de control.")
+        value = value.strip()
+        if not value:
+            raise ValueError("El recurso no puede estar vacío.")
+        return value
 
 
 class RiskSimulationRequest(BaseModel):
@@ -920,6 +954,14 @@ def get_authentication_readiness() -> dict[str, str]:
     return {"status": "ready"}
 
 
+# Únicos datasets que consume el frontend desde /api/datasets (SectorDataContext y reportGenerator).
+# Los demás (hydrocarbonData, operationalData, registryData, environmentalData, priceObservations)
+# tienen su propio endpoint: hydrocarbonData exige `dashboard`, los importados exigen `fuentes` y
+# operationalData (/api/datasets/operations) solo exige sesión, por decisión explícita, porque lo usan
+# Dashboard y Riesgos. Ninguno debe salir por esta ruta.
+PUBLIC_DATASET_KEYS = ("facilities", "complaints", "fuelDictionary", "cases", "resolutions")
+
+
 @app.get("/api/datasets")
 def get_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     try:
@@ -927,7 +969,7 @@ def get_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any
     except Exception as error:
         logger.exception("No se pudieron consultar los datasets de PostgreSQL.")
         raise HTTPException(status_code=503, detail="No se pudieron consultar los datasets.") from error
-    return {key: value["rows"] for key, value in datasets.items()}
+    return {key: datasets[key]["rows"] for key in PUBLIC_DATASET_KEYS if key in datasets}
 
 
 @app.get("/api/datasets/hydrocarbons")
@@ -966,7 +1008,7 @@ def get_operational_datasets(_: dict[str, Any] = Depends(get_current_user)) -> d
 
 
 @app.get("/api/datasets/imported")
-def get_imported_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+def get_imported_datasets(_: dict[str, Any] = Depends(get_source_reader)) -> dict[str, Any]:
     try:
         datasets = database.load_imported_data()
         return {
@@ -2012,10 +2054,10 @@ def update_ai_governance_control(
             control_id, request.status, evidence, user["username"]
         )
     except Exception as error:
-        logger.exception("No se pudo guardar la evaluaciÃ³n del control de gobernanza %s.", control_id)
-        raise HTTPException(status_code=503, detail="No se pudo guardar la evaluaciÃ³n del control.") from error
+        logger.exception("No se pudo guardar la evaluación del control de gobernanza %s.", control_id)
+        raise HTTPException(status_code=503, detail="No se pudo guardar la evaluación del control.") from error
     if not control:
-        raise HTTPException(status_code=404, detail="No se encontrÃ³ el control de gobernanza solicitado.")
+        raise HTTPException(status_code=404, detail="No se encontró el control de gobernanza solicitado.")
     return control
 
 
@@ -2534,13 +2576,75 @@ def get_road_impact_model(user: dict[str, Any] = Depends(get_current_user)) -> d
     return risk_model.model_status(IMPORTS_PATH)
 
 
+MAX_REPORT_BYTES = _env_positive_int("MAX_REPORT_BYTES", 50 * 1024 * 1024, max_value=500 * 1024 * 1024)
+
+
+def _format_size_limit(max_bytes: int) -> str:
+    """Límite legible: bytes bajo 1 KiB, KB enteros bajo 1 MiB y MB (coma decimal) desde 1 MiB."""
+    if max_bytes < 1024:
+        return f"{max_bytes} bytes"
+    if max_bytes < 1024 * 1024:
+        return f"{max_bytes // 1024} KB"
+    megabytes = round(max_bytes / (1024 * 1024), 1)
+    return f"{megabytes:g}".replace(".", ",") + " MB"
+
+
+# Tope global de subidas simultáneas de reportes. Un contador entero es seguro en un único bucle
+# de eventos: entre la comprobación y el incremento no hay ningún `await`.
+MAX_CONCURRENT_REPORT_UPLOADS = _env_positive_int("MAX_CONCURRENT_REPORT_UPLOADS", 4, max_value=1000)
+_active_report_uploads = 0
+
+# Tope por usuario y plazo total de lectura del cuerpo: sin ellos, un solo usuario con cuerpos
+# lentos podría ocupar todas las plazas globales. Mismo razonamiento que el contador global:
+# no hay `await` entre comprobar e incrementar.
+MAX_REPORT_UPLOADS_PER_USER = _env_positive_int("MAX_REPORT_UPLOADS_PER_USER", 1, max_value=1000)
+REPORT_UPLOAD_TIMEOUT_SECONDS = _env_positive_int("REPORT_UPLOAD_TIMEOUT_SECONDS", 120, max_value=3600)
+_active_report_uploads_by_user: dict[str, int] = {}
+
+
+async def _stream_body_to_file(
+    request: Request, max_bytes: int, destination: Path, timeout_seconds: float | None = None,
+) -> int:
+    """Guarda el cuerpo en `destination` por bloques y devuelve los bytes escritos.
+
+    Corta con 413 en cuanto supera `max_bytes` y con `TimeoutError` si la lectura del cuerpo
+    supera `timeout_seconds`. El plazo envuelve solo el bucle de lectura, dentro del
+    `async with`, para que el archivo se cierre fuera del ámbito cancelado (si no, en Windows
+    el `.part` quedaría abierto y no se podría borrar). La escritura va por anyio para no
+    bloquear el bucle de eventos. El borrado del archivo parcial es responsabilidad de quien llama.
+    """
+    too_large = HTTPException(
+        status_code=413,
+        detail=f"El reporte supera el tamaño máximo de {_format_size_limit(max_bytes)}.",
+    )
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > max_bytes:
+        raise too_large
+    received = 0
+    async with await anyio.open_file(destination, "wb") as output:
+        with anyio.fail_after(timeout_seconds):
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > max_bytes:
+                    raise too_large
+                await output.write(chunk)
+    return received
+
+
 @app.get("/api/generated-reports")
 def get_generated_reports(user: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
     _require_permission(user, "reportes", "No tienes permiso para consultar reportes.")
+    allowed_types = access_policy.accessible_report_types(user)
+    include_unknown = access_policy.can_access_unknown_report_types(user)
     try:
         with database.connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM generated_reports ORDER BY created_at DESC LIMIT 500"
+                """
+                SELECT * FROM generated_reports
+                WHERE report_type = ANY(%s) OR (%s AND NOT report_type = ANY(%s))
+                ORDER BY created_at DESC LIMIT 500
+                """,
+                (allowed_types, include_unknown, sorted(access_policy.KNOWN_REPORT_TYPES)),
             ).fetchall()
         return [_public_report(row) for row in rows]
     except Exception as error:
@@ -2560,8 +2664,7 @@ async def save_generated_report(
     if report_type not in access_policy.REPORT_TYPES_BY_ROLE.get(user["role"], []):
         raise HTTPException(status_code=403, detail="No tienes permiso para generar este tipo de reporte.")
     _require_permission(user, "reportes", "No tienes permiso para generar reportes.")
-    module_permission = access_policy.REPORT_PERMISSION_BY_TYPE.get(report_type)
-    if module_permission is None or not access_policy.has_permission(user, module_permission):
+    if not access_policy.can_access_report_type(user, report_type):
         raise HTTPException(status_code=403, detail="No tienes permiso sobre el módulo de este reporte.")
     try:
         section_list = json.loads(sections)
@@ -2575,27 +2678,77 @@ async def save_generated_report(
     extension = extensions.get(content_type)
     if extension is None:
         raise HTTPException(status_code=415, detail="Formato de reporte no compatible.")
-    body = await request.body()
-    if not body:
-        raise HTTPException(status_code=422, detail="El archivo de reporte está vacío.")
+    global _active_report_uploads
+    username = user["username"]
+    # Se comprueban ambos topes antes de incrementar cualquiera, para no dejar contadores desfasados.
+    if _active_report_uploads >= MAX_CONCURRENT_REPORT_UPLOADS:
+        raise HTTPException(
+            status_code=429,
+            detail="Hay demasiadas subidas de reportes en curso. Inténtalo de nuevo en unos segundos.",
+            headers={"Retry-After": "5"},
+        )
+    if _active_report_uploads_by_user.get(username, 0) >= MAX_REPORT_UPLOADS_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail="Ya tienes una subida de reporte en curso. Espera a que termine antes de iniciar otra.",
+            headers={"Retry-After": "5"},
+        )
+    _active_report_uploads += 1
+    _active_report_uploads_by_user[username] = _active_report_uploads_by_user.get(username, 0) + 1
+    try:
+        return await _store_generated_report(
+            request, name, report_type, period, section_list, extension, user,
+        )
+    finally:
+        _active_report_uploads -= 1
+        remaining = _active_report_uploads_by_user.get(username, 1) - 1
+        if remaining > 0:
+            _active_report_uploads_by_user[username] = remaining
+        else:
+            _active_report_uploads_by_user.pop(username, None)
 
+
+async def _store_generated_report(
+    request: Request,
+    name: str,
+    report_type: str,
+    period: str,
+    section_list: list[str],
+    extension: str,
+    user: dict[str, Any],
+) -> dict[str, Any]:
     report_id = str(uuid.uuid4())
     file_name = f"{report_id}{extension}"
     file_path = database.REPORTS_PATH / file_name
+    temp_path = database.REPORTS_PATH / f".{report_id}.part"
+    stored = False
     try:
-        file_path.write_bytes(body)
+        try:
+            # Plazo total de lectura del cuerpo (anti slow-upload); el .part lo borra el `finally`.
+            size = await _stream_body_to_file(
+                request, MAX_REPORT_BYTES, temp_path, timeout_seconds=REPORT_UPLOAD_TIMEOUT_SECONDS,
+            )
+            if size == 0:
+                raise HTTPException(status_code=422, detail="El archivo de reporte está vacío.")
+            await anyio.to_thread.run_sync(os.replace, temp_path, file_path)
+        except ClientDisconnect as error:
+            raise HTTPException(status_code=400, detail="Se interrumpió la subida del reporte antes de terminar.") from error
+        except TimeoutError as error:
+            raise HTTPException(
+                status_code=408,
+                detail=f"La subida del reporte superó el tiempo máximo de {REPORT_UPLOAD_TIMEOUT_SECONDS} segundos.",
+            ) from error
         with database.connection() as conn:
             row = conn.execute(
                 """
                 INSERT INTO generated_reports
-                    (id, file_name, name, report_type, period, username, role, sections, size_bytes, seq)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        (SELECT COALESCE(MAX(seq), 0) + 1 FROM generated_reports))
+                    (id, file_name, name, report_type, period, username, role, sections, size_bytes)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 (
                     report_id, file_name, name, report_type, period, user["username"], user["role"],
-                    Jsonb(section_list), len(body),
+                    Jsonb(section_list), size,
                 ),
             ).fetchone()
             conn.execute(
@@ -2605,11 +2758,28 @@ async def save_generated_report(
                 """,
                 (user["username"], user["role"], f"{report_type} · {period}"),
             )
+        stored = True
         return _public_report(row)
+    except HTTPException:
+        raise
     except Exception as error:
-        file_path.unlink(missing_ok=True)
         logger.exception("No se pudo persistir el reporte generado.")
         raise HTTPException(status_code=503, detail="No se pudo guardar el reporte.") from error
+    finally:
+        # También ante cancelaciones (asyncio.CancelledError no es Exception): no deja archivos huérfanos.
+        if not stored:
+            temp_path.unlink(missing_ok=True)
+            file_path.unlink(missing_ok=True)
+
+
+def _log_report_access(user: dict[str, Any], action: str, resource: str, result: str) -> None:
+    """Registra la consulta/descarga en el servidor; un fallo del log no debe romper la descarga."""
+    try:
+        _append_access_event(
+            username=user["username"], role=user["role"], action=action, resource=resource, result=result,
+        )
+    except Exception:
+        logger.exception("No se pudo registrar el evento de acceso al reporte.")
 
 
 @app.get("/api/generated-reports/{report_id}")
@@ -2622,11 +2792,18 @@ def download_generated_report(
     try:
         with database.connection() as conn:
             report = conn.execute("SELECT * FROM generated_reports WHERE id = %s", (report_id,)).fetchone()
+        # Mismo 404 que si no existiera: no se revela qué reportes de otros módulos hay.
         if not report:
+            raise HTTPException(status_code=404, detail="No se encontró el reporte solicitado.")
+        action = "Descarga de reporte" if download else "Consulta de reporte"
+        resource = f"{report['report_type']} · RPT-{report['seq']:03d}"
+        if not access_policy.can_access_report_type(user, report["report_type"]):
+            _log_report_access(user, action, resource, "Denegado")
             raise HTTPException(status_code=404, detail="No se encontró el reporte solicitado.")
         file_path = database.REPORTS_PATH / report["file_name"]
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="El archivo del reporte ya no está disponible.")
+        _log_report_access(user, action, resource, "Permitido")
         disposition = "attachment" if download else "inline"
         return FileResponse(file_path, filename=report["file_name"], content_disposition_type=disposition)
     except HTTPException:
@@ -2950,10 +3127,33 @@ def get_model_status(_: dict[str, Any] = Depends(get_current_user)) -> dict[str,
 
 # En Render, la misma API entrega el frontend ya compilado. En desarrollo local
 # Vite continúa sirviendo la interfaz y esta ruta no se monta.
+class SPAStaticFiles(StaticFiles):
+    """Sirve el build de React y devuelve index.html para las rutas del cliente (/riesgos, /reportes...).
+
+    No hay fallback para /api/* (una ruta inexistente debe seguir siendo un 404 JSON) ni para
+    rutas con extensión (un asset que falta no debe recibir HTML con código 200).
+    """
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as error:
+            normalized = path.strip("/")
+            if (
+                error.status_code != 404
+                or scope.get("method") not in {"GET", "HEAD"}
+                or normalized == "api"
+                or normalized.startswith("api/")
+                or Path(normalized).suffix
+            ):
+                raise
+            return await super().get_response("index.html", scope)
+
+
 frontend_dist = os.environ.get("FRONTEND_DIST", "").strip()
 if frontend_dist:
     frontend_path = Path(frontend_dist)
     if frontend_path.is_dir():
-        app.mount("/", StaticFiles(directory=frontend_path, html=True), name="frontend")
+        app.mount("/", SPAStaticFiles(directory=frontend_path, html=True), name="frontend")
     else:
-        logger.warning("FRONTEND_DIST no existe; la API se iniciarÃ¡ sin archivos estÃ¡ticos: %s", frontend_path)
+        logger.warning("FRONTEND_DIST no existe; la API se iniciará sin archivos estáticos: %s", frontend_path)
