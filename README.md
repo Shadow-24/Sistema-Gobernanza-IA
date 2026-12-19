@@ -199,7 +199,8 @@ reciente y los rangos del registro de precios minoristas. Estos registros
 administrativos no se interpretan como existencias, envíos, rutas recorridas ni
 mediciones de sensores; tampoco se generan alertas ambientales sin umbrales
 configurados. Los originales se sirven desde la API autenticada, no como
-archivos públicos del frontend.
+archivos públicos del frontend (tampoco en `npm run dev`: Vite ya no expone
+`public/imports`).
 Los módulos seleccionan automáticamente el último periodo disponible en cada
 fuente; las coberturas pueden diferir y las secciones conceptuales o simuladas
 se identifican como tales. El historial de reportes se muestra del más reciente
@@ -207,6 +208,30 @@ al más antiguo y su periodo se configura al generar cada reporte.
 Los reportes incorporan las observaciones operativas del periodo seleccionado
 para las tendencias, el transporte de gas, la distribución y las ventas; no
 presentan datos de rutas, existencias o alertas que no estén en las fuentes.
+
+### Reportes generados y registro de accesos
+
+- **Archivos fuente (permiso Fuentes).** `GET /api/source-files`,
+  `GET /api/source-files/{archivo}` y `GET /api/source-files/{archivo}/preview`
+  exigen el permiso `fuentes`; sin él responden 403 ("No tienes permiso para
+  consultar las fuentes de datos.") y no se registra ningún evento. Al retirar
+  ese permiso con `PATCH /api/users/{usuario}`, la cuenta deja de poder listar,
+  descargar o previsualizar los originales. Cada descarga permitida registra
+  una "Consulta de fuente" y cada vista previa una "Vista previa de fuente".
+- **Datos derivados para reportes (permiso del módulo).** Los reportes no
+  descargan archivos originales. La sección Hidrocarburos del Dashboard
+  Ejecutivo (y la pestaña Dashboard > Hidrocarburos) usa
+  `GET /api/datasets/hydrocarbons`, que devuelve las determinaciones mensuales
+  (`Determinación+AAAA.xlsx`) y las supervisiones/PAS (`MNHL1-PAS HL.xlsx`) ya
+  extraídas al importar y guardadas en `sector_datasets` (clave
+  `hydrocarbonData`). Exige el permiso `dashboard`, el mismo que el servidor
+  exige para generar un Dashboard Ejecutivo, de modo que todo rol autorizado a
+  generarlo obtiene los datos de hidrocarburos aunque no tenga `fuentes`, y
+  generar el reporte no añade eventos "Consulta de fuente".
+- **Registro.** Al guardar un reporte (`POST /api/generated-reports`) se
+  comprueban el rol, el permiso `reportes` y el permiso del módulo del tipo de
+  reporte (`REPORT_PERMISSION_BY_TYPE` en `api/access_policy.py`), y se
+  registra un único evento "Generación de reporte".
 
 En producción, configura un proxy inverso que dirija las rutas `/api/*` al
 servicio Python; el proxy de Vite solo aplica durante el desarrollo.

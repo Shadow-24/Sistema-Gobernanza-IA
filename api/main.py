@@ -198,6 +198,18 @@ def get_demand_model_analyst(user: dict[str, Any] = Depends(get_current_user)) -
     return _require_action(user, "demand_model.train")
 
 
+def get_dashboard_reader(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    _require_permission(user, "dashboard", "No tienes permiso para consultar el dashboard.")
+    return user
+
+
+def get_source_reader(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    # Los archivos originales solo se entregan con el permiso de Fuentes; los reportes y el
+    # dashboard usan los datos ya estructurados en PostgreSQL (p. ej. /api/datasets/hydrocarbons).
+    _require_permission(user, "fuentes", "No tienes permiso para consultar las fuentes de datos.")
+    return user
+
+
 def _record_demand_model_operation(
     operation: str,
     succeeded: bool,
@@ -919,7 +931,12 @@ def get_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any
 
 
 @app.get("/api/datasets/hydrocarbons")
-def get_hydrocarbon_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+def get_hydrocarbon_datasets(_: dict[str, Any] = Depends(get_dashboard_reader)) -> dict[str, Any]:
+    """Determinaciones y supervisiones/PAS mensuales ya extraídas de los Excel al importar.
+
+    Alimenta la pestaña Hidrocarburos y la sección del mismo nombre del Dashboard Ejecutivo,
+    por lo que exige el permiso `dashboard` y no el de Fuentes.
+    """
     try:
         datasets = database.load_datasets()
         hydrocarbon_data = datasets.get("hydrocarbonData")
@@ -963,7 +980,7 @@ def get_imported_datasets(_: dict[str, Any] = Depends(get_current_user)) -> dict
 
 
 @app.get("/api/source-files")
-def get_source_files(_: dict[str, Any] = Depends(get_current_user)) -> list[dict[str, Any]]:
+def get_source_files(_: dict[str, Any] = Depends(get_source_reader)) -> list[dict[str, Any]]:
     try:
         return database.list_source_files()
     except Exception as error:
@@ -974,7 +991,7 @@ def get_source_files(_: dict[str, Any] = Depends(get_current_user)) -> list[dict
 @app.get("/api/source-files/{file_name}")
 def download_source_file(
     file_name: str,
-    user: dict[str, Any] = Depends(get_current_user),
+    user: dict[str, Any] = Depends(get_source_reader),
 ) -> Response:
     try:
         source = database.get_source_file(file_name)
@@ -1009,7 +1026,7 @@ def download_source_file(
 def preview_source_file(
     file_name: str,
     sheet: str | None = Query(default=None, max_length=128),
-    user: dict[str, Any] = Depends(get_current_user),
+    user: dict[str, Any] = Depends(get_source_reader),
 ) -> dict[str, Any]:
     try:
         preview = database.preview_source_file(file_name, sheet)
