@@ -251,13 +251,20 @@ presentan datos de rutas, existencias o alertas que no estén en las fuentes.
   `MAX_REPORT_BYTES`, y `read_body 150s` para cortar cuerpos lentos en el proxy;
   debe quedar por encima de `REPORT_UPLOAD_TIMEOUT_SECONDS` para que sea la API
   quien responda 408 (con 120 s, una subida de 50 MB necesita ~3,5 Mbit/s).
+  `read_body` se aplica a todas las peticiones que pasan por Caddy, no solo a los
+  reportes. Los contadores de subidas viven en memoria de cada proceso: con varios
+  workers de uvicorn (p. ej. `WEB_CONCURRENCY`) los topes efectivos se multiplican
+  por el número de workers; las imágenes actuales arrancan uno solo.
 - `GET /api/datasets` solo devuelve `facilities`, `complaints`, `fuelDictionary`,
-  `cases` y `resolutions` (`PUBLIC_DATASET_KEYS`); el resto de datasets se sirve
-  por endpoints con permiso. `GET /api/datasets/imported` exige el permiso
+  `cases` y `resolutions` (`PUBLIC_DATASET_KEYS`); el resto tiene endpoint propio:
+  hidrocarburos exige Dashboard y `GET /api/datasets/operations` (datos
+  operativos sectoriales agregados, usados por Dashboard y Riesgos) solo exige
+  sesión. `GET /api/datasets/imported` exige el permiso
   Fuentes. Las consultas y descargas de reportes las registra el
   servidor (`Consulta de reporte`, `Descarga de reporte`, también las denegadas).
 - `POST /api/access-events` solo acepta las acciones que registra la interfaz
-  (`CLIENT_ACCESS_ACTIONS` en `api/main.py`). Los eventos de inicio y cierre de
+  (`CLIENT_ACCESS_ACTIONS` en `api/main.py`) y rechaza en `resource` los
+  caracteres de control e invisibles (marcas bidi, ancho cero). Los eventos de inicio y cierre de
   sesión, generación de reportes o consulta de fuentes los escribe el servidor.
 - Los archivos de `public/imports` no se publican como estáticos: los
   originales solo se obtienen por `/api/source-files/{nombre}` (sesión y permiso

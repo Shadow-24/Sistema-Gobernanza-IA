@@ -31,6 +31,16 @@ class ClientAccessEventTests(unittest.TestCase):
             with self.assertRaises(ValidationError, msg=repr(resource)):
                 api_main.AccessEventRequest(action="Acceso a módulo", resource=resource)
 
+    def test_resource_with_invisible_or_bidi_characters_is_rejected(self) -> None:
+        for char in ("\u200b", "\u200d", "\u200e", "\u200f", "\u2028", "\u2029",
+                     "\u202a", "\u202e", "\u2066", "\u2069", "\ufeff"):
+            with self.assertRaises(ValidationError, msg=repr(char)):
+                api_main.AccessEventRequest(action="Acceso a módulo", resource=f"Reportes{char}x")
+
+    def test_resource_keeps_ordinary_accents_and_symbols(self) -> None:
+        resource = "Gestión de Riesgos · Año 2026 – ñ ü €"
+        self.assertEqual(api_main.AccessEventRequest(action="Acceso a módulo", resource=resource).resource, resource)
+
     def test_resource_is_stripped_and_keeps_the_dot_separator(self) -> None:
         request = api_main.AccessEventRequest(action="Vista previa web de reporte", resource="  Dashboard · 2026  ")
         self.assertEqual(request.resource, "Dashboard · 2026")

@@ -652,6 +652,28 @@ class ReportUploadAbuseProtectionTests(unittest.TestCase):
         self.assertEqual(api_main._active_report_uploads, 0)
         self.assertEqual(self.by_user, {})
 
+    def test_part_file_is_closed_when_the_timeout_fires(self) -> None:
+        # Si el plazo envolviera el `async with`, el cierre correría dentro del ámbito cancelado y no
+        # llegaría a ejecutarse: en Windows el .part abierto no se puede borrar (500 en vez de 408).
+        import anyio
+
+        opened = []
+        real_open_file = anyio.open_file
+
+        async def tracking_open_file(*args, **kwargs):
+            handle = await real_open_file(*args, **kwargs)
+            opened.append(handle)
+            return handle
+
+        with patch.object(api_main, "REPORT_UPLOAD_TIMEOUT_SECONDS", 0.2), \
+                patch.object(api_main.anyio, "open_file", tracking_open_file):
+            with self.assertRaises(HTTPException) as error:
+                self._save(self._stalled_request())
+        self.assertEqual(error.exception.status_code, 408)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].wrapped.closed)
+        self.assertEqual(self._files(), [])
+
 
 class ReportUploadPerUserEdgeCaseTests(unittest.TestCase):
     """Casos límite de los contadores global y por usuario (sin claves ni cuentas colgadas)."""

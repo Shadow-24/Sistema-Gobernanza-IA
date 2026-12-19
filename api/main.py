@@ -331,7 +331,10 @@ CLIENT_ACCESS_ACTIONS = (
 ClientAccessAction = Literal[CLIENT_ACCESS_ACTIONS]  # type: ignore[valid-type]
 
 
-_CONTROL_CHARS = re.compile(r"[\u0000-\u001f\u007f-\u009f]")
+# Controles C0/C1 y caracteres invisibles que pueden alterar cómo se muestra el texto:
+# ancho cero y marcas de dirección (U+200B-200F), separadores de línea/párrafo (U+2028-2029),
+# incrustaciones y anulaciones bidi (U+202A-202E), aislamientos bidi (U+2066-2069) y BOM (U+FEFF).
+_CONTROL_CHARS = re.compile(r"[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
 
 
 class AccessEventRequest(BaseModel):
@@ -342,8 +345,8 @@ class AccessEventRequest(BaseModel):
     @field_validator("resource")
     @classmethod
     def _clean_resource(cls, value: str) -> str:
-        # Sin caracteres de control (saltos de línea, tabuladores...) para que nadie pueda forjar
-        # líneas falsas en el log. El separador " · " del frontend es legítimo y se conserva.
+        # Sin caracteres de control (saltos de línea, tabuladores...) ni invisibles (bidi, ancho
+        # cero) para que nadie pueda forjar líneas falsas o texto engañoso en el log. El separador " · " del frontend es legítimo y se conserva.
         if _CONTROL_CHARS.search(value):
             raise ValueError("El recurso no puede contener caracteres de control.")
         value = value.strip()
@@ -953,7 +956,9 @@ def get_authentication_readiness() -> dict[str, str]:
 
 # Únicos datasets que consume el frontend desde /api/datasets (SectorDataContext y reportGenerator).
 # Los demás (hydrocarbonData, operationalData, registryData, environmentalData, priceObservations)
-# tienen su propio endpoint con permiso; no deben salir por esta ruta abierta a todo usuario autenticado.
+# tienen su propio endpoint: hydrocarbonData exige `dashboard`, los importados exigen `fuentes` y
+# operationalData (/api/datasets/operations) solo exige sesión, por decisión explícita, porque lo usan
+# Dashboard y Riesgos. Ninguno debe salir por esta ruta.
 PUBLIC_DATASET_KEYS = ("facilities", "complaints", "fuelDictionary", "cases", "resolutions")
 
 
@@ -2597,11 +2602,16 @@ REPORT_UPLOAD_TIMEOUT_SECONDS = _env_positive_int("REPORT_UPLOAD_TIMEOUT_SECONDS
 _active_report_uploads_by_user: dict[str, int] = {}
 
 
-async def _stream_body_to_file(request: Request, max_bytes: int, destination: Path) -> int:
+async def _stream_body_to_file(
+    request: Request, max_bytes: int, destination: Path, timeout_seconds: float | None = None,
+) -> int:
     """Guarda el cuerpo en `destination` por bloques y devuelve los bytes escritos.
 
-    Corta con 413 en cuanto supera `max_bytes`. La escritura va por anyio para no bloquear el
-    bucle de eventos. El borrado del archivo parcial es responsabilidad de quien llama.
+    Corta con 413 en cuanto supera `max_bytes` y con `TimeoutError` si la lectura del cuerpo
+    supera `timeout_seconds`. El plazo envuelve solo el bucle de lectura, dentro del
+    `async with`, para que el archivo se cierre fuera del ámbito cancelado (si no, en Windows
+    el `.part` quedaría abierto y no se podría borrar). La escritura va por anyio para no
+    bloquear el bucle de eventos. El borrado del archivo parcial es responsabilidad de quien llama.
     """
     too_large = HTTPException(
         status_code=413,
@@ -2612,11 +2622,12 @@ async def _stream_body_to_file(request: Request, max_bytes: int, destination: Pa
         raise too_large
     received = 0
     async with await anyio.open_file(destination, "wb") as output:
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > max_bytes:
-                raise too_large
-            await output.write(chunk)
+        with anyio.fail_after(timeout_seconds):
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > max_bytes:
+                    raise too_large
+                await output.write(chunk)
     return received
 
 
@@ -2714,8 +2725,9 @@ async def _store_generated_report(
     try:
         try:
             # Plazo total de lectura del cuerpo (anti slow-upload); el .part lo borra el `finally`.
-            with anyio.fail_after(REPORT_UPLOAD_TIMEOUT_SECONDS):
-                size = await _stream_body_to_file(request, MAX_REPORT_BYTES, temp_path)
+            size = await _stream_body_to_file(
+                request, MAX_REPORT_BYTES, temp_path, timeout_seconds=REPORT_UPLOAD_TIMEOUT_SECONDS,
+            )
             if size == 0:
                 raise HTTPException(status_code=422, detail="El archivo de reporte está vacío.")
             await anyio.to_thread.run_sync(os.replace, temp_path, file_path)
