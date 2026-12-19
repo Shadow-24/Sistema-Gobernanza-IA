@@ -3,6 +3,10 @@ import JSZip from "jszip";
 import * as XLSX from "xlsx";
 import { PdfCanvasViewer } from "./PdfCanvasViewer";
 
+// Vista previa de hojas de cálculo: tope de tamaño antes de parsear y filas que se muestran.
+const MAX_SPREADSHEET_PREVIEW_BYTES = 10 * 1024 * 1024;
+const SPREADSHEET_PREVIEW_ROWS = 100;
+
 type PreviewContent = {
   url?: string;
   text?: string;
@@ -37,8 +41,17 @@ export function DocumentPreviewModal({
           preview = { url: objectUrl };
         } else if (["txt", "csv"].includes(extension ?? "")) {
           preview = { text: await blob.text() };
+        } else if (["xls", "xlsx"].includes(extension ?? "") && blob.size > MAX_SPREADSHEET_PREVIEW_BYTES) {
+          preview = { message: "La hoja de cálculo es demasiado grande para la vista previa. Puedes descargar el archivo." };
         } else if (["xls", "xlsx"].includes(extension ?? "")) {
-          const workbook = XLSX.read(await blob.arrayBuffer(), { type: "array" });
+          // El archivo lo sube otro usuario: se leen solo las filas que se muestran y sin fórmulas ni HTML,
+          // para que una hoja enorme o malformada no bloquee la pestaña de quien la previsualiza.
+          const workbook = XLSX.read(await blob.arrayBuffer(), {
+            type: "array",
+            sheetRows: SPREADSHEET_PREVIEW_ROWS + 1,
+            cellFormula: false,
+            cellHTML: false,
+          });
           preview = {
             sheets: workbook.SheetNames.map((name) => {
               const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[name], {
@@ -46,7 +59,7 @@ export function DocumentPreviewModal({
                 defval: "",
                 blankrows: false,
               });
-              return { name, rows: rows.slice(0, 100).map((row) => row.slice(0, 20)) };
+              return { name, rows: rows.slice(0, SPREADSHEET_PREVIEW_ROWS).map((row) => row.slice(0, 20)) };
             }),
           };
         } else if (extension === "docx") {
