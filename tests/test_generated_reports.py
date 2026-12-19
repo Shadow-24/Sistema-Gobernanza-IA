@@ -653,6 +653,177 @@ class ReportUploadAbuseProtectionTests(unittest.TestCase):
         self.assertEqual(self.by_user, {})
 
 
+class ReportUploadPerUserEdgeCaseTests(unittest.TestCase):
+    """Casos límite de los contadores global y por usuario (sin claves ni cuentas colgadas)."""
+
+    _files = ReportUploadRobustnessTests._files
+    _ok_conn = ReportUploadRobustnessTests._ok_conn
+
+    def setUp(self) -> None:
+        for name, value in (("_active_report_uploads", 0), ("_active_report_uploads_by_user", {})):
+            patcher = patch.object(api_main, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def _call(self, username: str, request: Request):
+        account = user(policy.GERENTE)
+        account["username"] = username
+        return api_main.save_generated_report(
+            request, name="Reporte", report_type="Dashboard Ejecutivo", period="2026",
+            sections="[]", user=account,
+        )
+
+    def _run(self, username: str, request: Request, conn: MagicMock | None = None):
+        with (
+            patch.object(database, "connection", fake_connection(conn or self._ok_conn())),
+            patch.object(database, "REPORTS_PATH", self.folder),
+        ):
+            return asyncio.run(self._call(username, request))
+
+    def _assert_clean(self) -> None:
+        self.assertEqual(api_main._active_report_uploads, 0)
+        self.assertEqual(api_main._active_report_uploads_by_user, {})
+
+    @staticmethod
+    def _scope() -> dict:
+        return {"type": "http", "method": "POST", "path": "/x", "headers": [(b"content-type", b"application/pdf")]}
+
+    def test_counters_are_clean_after_every_outcome(self) -> None:
+        async def gone():
+            return {"type": "http.disconnect"}
+
+        async def stalled():
+            await asyncio.sleep(30)
+
+        cases = [
+            ("success", lambda: self._run("ana", make_request(b"%PDF-1.7")), None),
+            ("413", lambda: self._run("ana", make_request(b"x" * 40, declared=0)), 413),
+            ("415", lambda: self._run("ana", make_request(b"x", content_type="text/plain")), 415),
+            ("422", lambda: self._run("ana", make_request(b"")), 422),
+            ("400 desconexion", lambda: self._run("ana", Request(self._scope(), gone)), 400),
+            ("408", lambda: self._run("ana", Request(self._scope(), stalled)), 408),
+        ]
+        with patch.object(api_main, "MAX_REPORT_BYTES", 16), patch.object(api_main, "REPORT_UPLOAD_TIMEOUT_SECONDS", 0.1):
+            for label, run, status in cases:
+                with self.subTest(label):
+                    if status is None:
+                        run()
+                    else:
+                        with self.assertRaises(HTTPException) as error:
+                            run()
+                        self.assertEqual(error.exception.status_code, status)
+                    self._assert_clean()
+                    self.assertEqual([p for p in self._files() if p.name.endswith(".part")], [])
+                    for leftover in self._files():
+                        leftover.unlink()
+
+    def test_timeout_after_partial_body_leaves_no_files_and_no_db_insert(self) -> None:
+        calls = {"n": 0}
+
+        async def receive():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"type": "http.request", "body": b"%PDF-partial", "more_body": True}
+            await asyncio.sleep(30)
+
+        conn = MagicMock()
+        with patch.object(api_main, "REPORT_UPLOAD_TIMEOUT_SECONDS", 0.2):
+            with self.assertRaises(HTTPException) as error:
+                self._run("ana", Request(self._scope(), receive), conn)
+        self.assertEqual(error.exception.status_code, 408)
+        self.assertEqual(self._files(), [])
+        conn.execute.assert_not_called()
+        self._assert_clean()
+
+    def test_user_can_upload_again_after_a_timeout(self) -> None:
+        async def stalled():
+            await asyncio.sleep(30)
+
+        with patch.object(api_main, "REPORT_UPLOAD_TIMEOUT_SECONDS", 0.1):
+            with self.assertRaises(HTTPException):
+                self._run("ana", Request(self._scope(), stalled))
+        self._run("ana", make_request(b"%PDF-1.7"))
+        self._assert_clean()
+
+    def test_global_cap_does_not_touch_the_user_counter(self) -> None:
+        conn = MagicMock()
+        with patch.object(api_main, "MAX_CONCURRENT_REPORT_UPLOADS", 1), patch.object(api_main, "_active_report_uploads", 1):
+            with self.assertRaises(HTTPException) as error:
+                self._run("ana", make_request(b"%PDF"), conn)
+            self.assertEqual(api_main._active_report_uploads, 1)
+        self.assertEqual(error.exception.status_code, 429)
+        self.assertEqual(error.exception.headers["Retry-After"], "5")
+        self.assertIn("demasiadas subidas", error.exception.detail)
+        self.assertNotIn("Ya tienes", error.exception.detail)
+        self.assertEqual(api_main._active_report_uploads_by_user, {})
+        conn.execute.assert_not_called()
+        self.assertEqual(self._files(), [])
+
+    def test_different_users_upload_concurrently_while_the_same_user_is_blocked(self) -> None:
+        async def scenario() -> None:
+            gate = asyncio.Event()
+
+            def held_request() -> Request:
+                sent = {"first": False}
+
+                async def receive():
+                    if not sent["first"]:
+                        sent["first"] = True
+                        return {"type": "http.request", "body": b"%PDF", "more_body": True}
+                    await gate.wait()
+                    return {"type": "http.request", "body": b"-1.7", "more_body": False}
+
+                return Request(self._scope(), receive)
+
+            with (
+                patch.object(database, "connection", fake_connection(self._ok_conn())),
+                patch.object(database, "REPORTS_PATH", self.folder),
+                patch.object(api_main, "MAX_CONCURRENT_REPORT_UPLOADS", 4),
+                patch.object(api_main, "MAX_REPORT_UPLOADS_PER_USER", 1),
+            ):
+                first = asyncio.create_task(self._call("ana", held_request()))
+                second = asyncio.create_task(self._call("beto", held_request()))
+                await asyncio.sleep(0.05)
+                self.assertEqual(api_main._active_report_uploads, 2)
+                self.assertEqual(api_main._active_report_uploads_by_user, {"ana": 1, "beto": 1})
+                with self.assertRaises(HTTPException) as blocked:
+                    await self._call("ana", make_request(b"%PDF"))
+                self.assertEqual(blocked.exception.status_code, 429)
+                self.assertEqual(blocked.exception.headers["Retry-After"], "5")
+                self.assertIn("Ya tienes una subida", blocked.exception.detail)
+                self.assertEqual(api_main._active_report_uploads, 2)
+                self.assertEqual(api_main._active_report_uploads_by_user, {"ana": 1, "beto": 1})
+                gate.set()
+                await asyncio.gather(first, second)
+                self.assertEqual(api_main._active_report_uploads, 0)
+                self.assertEqual(api_main._active_report_uploads_by_user, {})
+                await self._call("ana", make_request(b"%PDF-1.7"))
+
+        asyncio.run(scenario())
+        self._assert_clean()
+
+    def test_per_user_limit_above_one_allows_that_many_and_no_more(self) -> None:
+        by_user = api_main._active_report_uploads_by_user
+        by_user["ana"] = 1
+        with patch.object(api_main, "MAX_REPORT_UPLOADS_PER_USER", 2):
+            self._run("ana", make_request(b"%PDF-1.7"))
+            self.assertEqual(by_user, {"ana": 1})
+            by_user["ana"] = 2
+            with self.assertRaises(HTTPException) as error:
+                self._run("ana", make_request(b"%PDF-1.7"))
+        self.assertEqual(error.exception.status_code, 429)
+        self.assertEqual(by_user, {"ana": 2})
+
+    def test_cancellation_and_disconnect_leave_no_user_keys(self) -> None:
+        with self.assertRaises(asyncio.CancelledError):
+            self._run("ana", ReportUploadRobustnessTests._cancelled_request())
+        self._assert_clean()
+        self.assertEqual(self._files(), [])
+
+
 class StaleReportPartCleanupTests(unittest.TestCase):
     def test_removes_only_old_part_files(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -687,6 +858,73 @@ class StaleReportPartCleanupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             with patch.object(database, "REPORTS_PATH", Path(folder) / "no-existe"):
                 self.assertEqual(database.cleanup_stale_report_parts(), 0)
+
+    def test_counts_every_old_part_and_keeps_old_final_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old_parts = [root / f".rep-{i}.pdf.part" for i in range(3)]
+            finals = [root / "RPT-001.pdf", root / "RPT-002.docx", root / "part", root / "x.part"]
+            fresh = root / ".fresh.pdf.part"
+            for path in (*old_parts, *finals, fresh):
+                path.write_bytes(b"x")
+            stale = time.time() - 5 * 3600
+            for path in (*old_parts, *finals):
+                os.utime(path, (stale, stale))
+            with patch.object(database, "REPORTS_PATH", root), self.assertLogs(database.logger, level=logging.INFO):
+                removed = database.cleanup_stale_report_parts()
+            self.assertEqual(removed, 3)
+            self.assertFalse(any(path.exists() for path in old_parts))
+            self.assertTrue(all(path.exists() for path in (*finals, fresh)))
+
+    def test_nothing_to_remove_returns_zero_without_logging_info(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            fresh = Path(folder) / ".fresh.part"
+            fresh.write_bytes(b"x")
+            with patch.object(database, "REPORTS_PATH", Path(folder)), self.assertNoLogs(database.logger, level=logging.INFO):
+                self.assertEqual(database.cleanup_stale_report_parts(), 0)
+            self.assertTrue(fresh.exists())
+
+    def test_custom_max_age_and_directories_named_part_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            recent = root / ".recent.part"
+            recent.write_bytes(b"x")
+            folder_part = root / ".dir.part"
+            folder_part.mkdir()
+            ago = time.time() - 120
+            os.utime(recent, (ago, ago))
+            os.utime(folder_part, (ago, ago))
+            with patch.object(database, "REPORTS_PATH", root), self.assertLogs(database.logger, level=logging.INFO):
+                self.assertEqual(database.cleanup_stale_report_parts(max_age_seconds=60), 1)
+            self.assertFalse(recent.exists())
+            self.assertTrue(folder_part.is_dir())
+
+    def test_one_failed_unlink_does_not_stop_the_others(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            parts = [root / ".a.part", root / ".b.part"]
+            stale = time.time() - 2 * 3600
+            for path in parts:
+                path.write_bytes(b"x")
+                os.utime(path, (stale, stale))
+            original = Path.unlink
+            seen: list[str] = []
+
+            def flaky(self_path, *args, **kwargs):
+                seen.append(self_path.name)
+                if len(seen) == 1:
+                    raise PermissionError("denegado")
+                return original(self_path, *args, **kwargs)
+
+            with (
+                patch.object(database, "REPORTS_PATH", root),
+                patch.object(Path, "unlink", flaky),
+                self.assertLogs(database.logger, level=logging.INFO),
+            ):
+                removed = database.cleanup_stale_report_parts()
+            self.assertEqual(removed, 1)
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(sum(path.exists() for path in parts), 1)
 
 
 class ReportSizeLimitMessageTests(unittest.TestCase):
