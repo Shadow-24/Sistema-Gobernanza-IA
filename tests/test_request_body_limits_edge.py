@@ -5,6 +5,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from test_request_body_limits import BodyLimitTestCase, MULTIPART, Result, multi
 
 ROOT = Path(__file__).resolve().parents[1]
 Middleware = api_main.RequestBodyLimitMiddleware
+Middleware_overhead = api_main.MULTIPART_OVERHEAD_BYTES
 
 
 async def stub_post(
@@ -79,7 +81,7 @@ class ContentTypeLimitTests(BodyLimitTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.limits(MAX_FORM_BODY_BYTES=100, MAX_REQUEST_BODY_BYTES=1000, MAX_MULTI_FILE_FORM_BODY_BYTES=500)
+        self.limits(MAX_FORM_BODY_BYTES=100, MAX_REQUEST_BODY_BYTES=1000, MAX_JSON_BODY_BYTES=1000, MAX_MULTI_FILE_FORM_BODY_BYTES=500)
 
     def test_form_content_type_variants_use_the_form_limit(self) -> None:
         for content_type in self.FORM_TYPES:
@@ -112,7 +114,7 @@ class ContentTypeLimitTests(BodyLimitTestCase):
 class PathAndMethodTests(BodyLimitTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.limits(MAX_FORM_BODY_BYTES=10, MAX_REQUEST_BODY_BYTES=10)
+        self.limits(MAX_FORM_BODY_BYTES=10, MAX_REQUEST_BODY_BYTES=10, MAX_JSON_BODY_BYTES=10)
 
     def test_only_paths_under_api_slash_are_limited(self) -> None:
         for path in ("/api", "/apix/foo", "/apix", "/", "/api2/x", "/static/api/x", "/API/x"):
@@ -155,7 +157,7 @@ class PathAndMethodTests(BodyLimitTestCase):
 class ContentLengthEdgeTests(BodyLimitTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.limits(MAX_REQUEST_BODY_BYTES=50, MAX_FORM_BODY_BYTES=50)
+        self.limits(MAX_REQUEST_BODY_BYTES=50, MAX_JSON_BODY_BYTES=50, MAX_FORM_BODY_BYTES=50)
 
     def test_exactly_at_the_limit_is_accepted(self) -> None:
         result = stub("/api/x", [b"x" * 50], "application/json", declared="50")
@@ -191,7 +193,7 @@ class ContentLengthEdgeTests(BodyLimitTestCase):
 class MultiFileEndpointTests(BodyLimitTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.limits(MAX_REQUEST_BODY_BYTES=10_000, MAX_FORM_BODY_BYTES=1_000, MAX_MULTI_FILE_FORM_BODY_BYTES=5_000)
+        self.limits(MAX_REQUEST_BODY_BYTES=10_000, MAX_JSON_BODY_BYTES=10_000, MAX_FORM_BODY_BYTES=1_000, MAX_MULTI_FILE_FORM_BODY_BYTES=5_000)
 
     def chunked(self, size: int) -> list[bytes]:
         """Multipart válido de `size` bytes en total, en bloques de 500."""
@@ -243,7 +245,7 @@ class ResponseShapeTests(BodyLimitTestCase):
         return body
 
     def test_413_from_header_and_from_stream(self) -> None:
-        self.limits(MAX_REQUEST_BODY_BYTES=10)
+        self.limits(MAX_REQUEST_BODY_BYTES=10, MAX_JSON_BODY_BYTES=10)
         by_header = stub("/api/x", [b"x"], "application/json", declared="99")
         by_stream = stub("/api/x", [b"x" * 99], "application/json")
         for result in (by_header, by_stream):
@@ -354,7 +356,7 @@ class ConfigClampingTests(unittest.TestCase):
 
     def run_main(self, env: dict[str, str], snippet: str) -> tuple[dict, str]:
         clean = {k: v for k, v in os.environ.items() if not k.startswith(
-            ("MAX_REQUEST", "MAX_FORM", "MAX_MULTI", "MAX_REPORT", "REQUEST_BODY", "REPORT_UPLOAD"))}
+            ("MAX_REQUEST", "MAX_FORM", "MAX_MULTI", "MAX_REPORT", "MAX_JSON", "JSON_BODY", "REQUEST_BODY", "REPORT_UPLOAD"))}
         clean.update(env)
         code = (
             "import json, logging, io, sys\n"
@@ -376,9 +378,11 @@ class ConfigClampingTests(unittest.TestCase):
 
     def test_request_limit_below_report_limit_clamps_up_and_warns(self) -> None:
         values, log = self.run_main({"MAX_REPORT_BYTES": "5000000", "MAX_REQUEST_BODY_BYTES": "1000"}, self.FIELDS)
-        self.assertEqual(values["MAX_REQUEST_BODY_BYTES"], 5_000_000)
-        self.assertLessEqual(values["MAX_FORM_BODY_BYTES"], 5_000_000)
-        self.assertLessEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], 5_000_000)
+        raw_limit = 5_000_000 + Middleware_overhead
+        self.assertEqual(values["MAX_REQUEST_BODY_BYTES"], raw_limit)
+        self.assertGreater(values["MAX_REQUEST_BODY_BYTES"], values["MAX_REPORT_BYTES"])
+        self.assertLessEqual(values["MAX_FORM_BODY_BYTES"], raw_limit)
+        self.assertLessEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], raw_limit)
         self.assertIn("MAX_REQUEST_BODY_BYTES", log)
         self.assertIn("1000", log)
 
@@ -417,11 +421,275 @@ class ConfigClampingTests(unittest.TestCase):
         self.assertEqual(values["MAX_REQUEST_BODY_BYTES"], 1024 ** 3)
         self.assertEqual(values["REQUEST_BODY_TIMEOUT_SECONDS"], 3600)
 
+    def test_json_limits_defaults_invalid_values_and_ceilings(self) -> None:
+        fields = "out = {k: getattr(m, k) for k in ('MAX_JSON_BODY_BYTES','JSON_BODY_TIMEOUT_SECONDS')}"
+        values, _ = self.run_main({}, fields)
+        self.assertEqual(values, {"MAX_JSON_BODY_BYTES": 1024 * 1024, "JSON_BODY_TIMEOUT_SECONDS": 30})
+        values, _ = self.run_main({"MAX_JSON_BODY_BYTES": "abc", "JSON_BODY_TIMEOUT_SECONDS": "-1"}, fields)
+        self.assertEqual(values, {"MAX_JSON_BODY_BYTES": 1024 * 1024, "JSON_BODY_TIMEOUT_SECONDS": 30})
+        values, _ = self.run_main({"MAX_JSON_BODY_BYTES": str(10 ** 10), "JSON_BODY_TIMEOUT_SECONDS": "99999"}, fields)
+        self.assertEqual(values, {"MAX_JSON_BODY_BYTES": 16 * 1024 * 1024, "JSON_BODY_TIMEOUT_SECONDS": 600})
+
     def test_form_limit_never_exceeds_global_and_multi_never_below_form(self) -> None:
         env = {"MAX_REPORT_BYTES": "1000", "MAX_REQUEST_BODY_BYTES": "2000", "MAX_FORM_BODY_BYTES": "999999"}
         values, _ = self.run_main(env, self.FIELDS)
-        self.assertEqual(values["MAX_FORM_BODY_BYTES"], 2000)
-        self.assertEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], 2000)
+        raw_limit = 1000 + Middleware_overhead  # el tope crudo sube a MAX_REPORT_BYTES + sobrecarga
+        self.assertEqual(values["MAX_REQUEST_BODY_BYTES"], raw_limit)
+        self.assertEqual(values["MAX_FORM_BODY_BYTES"], 999_999)
+        self.assertEqual(values["MAX_MULTI_FILE_FORM_BODY_BYTES"], raw_limit)
+
+
+async def raw_asgi(
+    path: str, headers: list, chunks: list[bytes], app, method: str = "POST", never_end: bool = False,
+) -> tuple[list[dict], list[dict]]:
+    """Ejecuta el middleware con una app arbitraria; devuelve (mensajes enviados, mensajes entregados)."""
+    pending = list(chunks)
+    sent: list[dict] = []
+    delivered: list[dict] = []
+
+    async def receive() -> dict:
+        if not pending:
+            await anyio.sleep(3600)
+        chunk = pending.pop(0)
+        message = {"type": "http.request", "body": chunk, "more_body": never_end or bool(pending)}
+        delivered.append(message)
+        return message
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "method": method, "path": path, "headers": headers}
+    await Middleware(app)(scope, receive, send)
+    return sent, delivered
+
+
+async def respond_without_reading(scope, receive, send):
+    await send({"type": "http.response.start", "status": 401, "headers": [(b"content-type", b"application/json")]})
+    await send({"type": "http.response.body", "body": b"{}"})
+
+
+async def read_all_then_respond(scope, receive, send):
+    while (await receive()).get("more_body"):
+        pass
+    await respond_without_reading(scope, receive, send)
+
+
+def start_headers(sent: list[dict]) -> dict[bytes, bytes]:
+    return dict(next(m for m in sent if m["type"] == "http.response.start")["headers"])
+
+
+class JsonLimitTests(BodyLimitTestCase):
+    def test_json_over_one_mb_is_413_before_auth_on_login(self) -> None:
+        over = api_main.MAX_JSON_BODY_BYTES + 1
+        result = self.run_post("/api/auth/login", [b"x"], "application/json", declared=over)
+        self.assertEqual(result.status, 413)
+        self.assertEqual(result.reads, 0)
+        self.assertIn("1 MB", json.loads(result.body)["detail"])
+        streamed = self.run_post("/api/auth/login", [b"x" * 65536] * 20, "application/json")
+        self.assertEqual(streamed.status, 413)
+        self.assertLess(streamed.bytes_read, api_main.MAX_JSON_BODY_BYTES + 65536 + 1)
+        self.db_mock.assert_not_called()
+
+    def test_json_within_the_limit_reaches_the_endpoint(self) -> None:
+        body = json.dumps({"username": "a", "password": "b"}).encode()
+        result = self.run_post("/api/auth/login", [body], "application/json", declared=len(body))
+        self.assertNotIn(result.status, (408, 413))
+
+    def test_slow_json_body_gets_408_at_the_json_deadline(self) -> None:
+        # El plazo JSON (0.2 s) es mucho menor que el general (5 s): corta el JSON, no el multipart.
+        self.limits(JSON_BODY_TIMEOUT_SECONDS=0.2, REQUEST_BODY_TIMEOUT_SECONDS=5)
+        result = self.run_post("/api/auth/login", [b"x"] * 50, "application/json", delay=0.1)
+        self.assertEqual(result.status, 408)
+        self.assertIn("0.2 segundos", json.loads(result.body)["detail"])
+        self.assertEqual(result.headers[b"connection"], b"close")
+
+    def test_408_message_states_the_deadline_of_the_route_type(self) -> None:
+        self.limits(JSON_BODY_TIMEOUT_SECONDS=5, REQUEST_BODY_TIMEOUT_SECONDS=0.2)
+        form = self.run_post("/api/audits/a1/documents", streaming_chunks(0), MULTIPART, never_end=True)
+        self.assertEqual(form.status, 408)
+        self.assertIn("0.2 segundos", json.loads(form.body)["detail"])
+
+    def test_limits_for_selects_by_route_and_content_type(self) -> None:
+        limits_for = Middleware._limits_for
+        json_limit = (api_main.MAX_JSON_BODY_BYTES, api_main.JSON_BODY_TIMEOUT_SECONDS)
+        form_timeout = api_main.REQUEST_BODY_TIMEOUT_SECONDS
+        self.assertEqual(limits_for("/api/auth/login", "application/json"), json_limit)
+        self.assertEqual(limits_for("/api/x", ""), json_limit)
+        self.assertEqual(limits_for("/api/generated-reports", "application/pdf"), (api_main.MAX_REQUEST_BODY_BYTES, form_timeout))
+        self.assertEqual(limits_for("/api/generated-reports/", "application/pdf"), json_limit)
+        self.assertEqual(limits_for("/api/generated-reports", MULTIPART), (api_main.MAX_FORM_BODY_BYTES, form_timeout))
+        self.assertEqual(limits_for("/api/x", MULTIPART), (api_main.MAX_FORM_BODY_BYTES, form_timeout))
+
+
+class ReportRawBodyTests(BodyLimitTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        from test_request_body_limits import ReportUploadTests
+        self._inner = ReportUploadTests("post_report")
+        self._inner.setUp()
+        self.addCleanup(self._inner.doCleanups)
+
+    def test_non_form_body_between_report_and_raw_limit_gets_the_endpoint_413(self) -> None:
+        # MAX_REPORT_BYTES=100 y límite crudo 1000: el JSON-like/PDF de 500 B llega al endpoint.
+        result = self._inner.post_report(500)
+        self.assertEqual(result.status, 413)
+        self.assertIn("El reporte supera el tamaño máximo", json.loads(result.body)["detail"])
+
+    def test_multipart_sent_to_the_report_path_gets_the_form_limit(self) -> None:
+        # Límite de formularios 50 B < 500 B < límite crudo 1000 B: por ser multipart se corta en 50.
+        body = b"x" * 500
+        result = self.run_post(
+            "/api/generated-reports", [body], MULTIPART, declared=len(body), query=REPORT_QUERY_FOR_TESTS,
+        )
+        self.assertEqual(result.status, 413)
+        self.assertIn("50 bytes", json.loads(result.body)["detail"])
+
+    def test_raw_body_paths_only_include_the_report_endpoint(self) -> None:
+        self.assertEqual(api_main.RAW_BODY_PATHS, frozenset({"/api/generated-reports"}))
+
+
+REPORT_QUERY_FOR_TESTS = "nombre=R&tipo=Dashboard%20Ejecutivo&periodo=2026"
+
+
+class DuplicateHeaderTests(BodyLimitTestCase):
+    def assert_rejected(self, headers: list) -> None:
+        called: list[bool] = []
+
+        async def app(scope, receive, send):
+            called.append(True)
+
+        sent, _ = asyncio.run(raw_asgi("/api/audits/a1/documents", headers, [b"x"], app))
+        self.assertFalse(called)
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        self.assertEqual(start["status"], 400)
+        self.assertEqual(dict(start["headers"])[b"connection"], b"close")
+        self.assertIn("detail", json.loads(sent[-1]["body"]))
+
+    def test_duplicate_content_type_is_400(self) -> None:
+        self.assert_rejected([
+            (b"content-type", MULTIPART.encode()), (b"content-type", b"application/octet-stream"),
+        ])
+        self.assert_rejected([
+            (b"content-type", b"application/octet-stream"), (b"content-type", MULTIPART.encode()),
+        ])
+
+    def test_duplicate_content_length_is_400(self) -> None:
+        self.assert_rejected([(b"content-length", b"1"), (b"content-length", b"1000")])
+
+    def test_duplicate_content_type_on_the_real_app_is_400(self) -> None:
+        result = asyncio.run(asgi_post_dup())
+        self.assertEqual(result.status, 400)
+
+    def test_single_headers_are_not_affected(self) -> None:
+        sent, _ = asyncio.run(raw_asgi(
+            "/api/x", [(b"content-type", b"application/json"), (b"content-length", b"1")], [b"x"], read_all_then_respond,
+        ))
+        self.assertEqual(next(m for m in sent if m["type"] == "http.response.start")["status"], 401)
+
+
+async def asgi_post_dup() -> Result:
+    result = Result()
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": b"x", "more_body": False}
+
+    async def send(message: dict) -> None:
+        if message["type"] == "http.response.start":
+            result.status = message["status"]
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": "/api/generated-reports", "raw_path": b"/api/generated-reports",
+        "query_string": b"", "root_path": "", "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+        "headers": [
+            (b"host", b"testserver"), (b"content-type", MULTIPART.encode()),
+            (b"content-type", b"application/octet-stream"),
+        ],
+    }
+    await api_main.app(scope, receive, send)
+    return result
+
+
+class ConnectionCloseTests(BodyLimitTestCase):
+    def run_raw(self, headers: list, chunks: list[bytes], app, **kwargs) -> dict[bytes, bytes]:
+        sent, _ = asyncio.run(raw_asgi("/api/generated-reports", headers, chunks, app, **kwargs))
+        return start_headers(sent)
+
+    def test_close_when_the_app_answers_before_reading_a_declared_body(self) -> None:
+        for headers in (
+            [(b"content-length", b"50000000")],
+            [(b"transfer-encoding", b"chunked")],
+            [(b"transfer-encoding", b"Chunked")],
+        ):
+            with self.subTest(headers=headers):
+                response = self.run_raw(headers, [b"x"], respond_without_reading, never_end=True)
+                self.assertEqual(response[b"connection"], b"close")
+                self.assertEqual(response[b"content-type"], b"application/json")
+
+    def test_close_is_not_duplicated(self) -> None:
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 401, "headers": [(b"Connection", b"close")]})
+            await send({"type": "http.response.body", "body": b""})
+
+        sent, _ = asyncio.run(raw_asgi("/api/x", [(b"content-length", b"9")], [b"x"], app, never_end=True))
+        names = [name.lower() for name, _ in next(m for m in sent if m["type"] == "http.response.start")["headers"]]
+        self.assertEqual(names.count(b"connection"), 1)
+
+    def test_no_close_when_the_body_was_fully_read(self) -> None:
+        response = self.run_raw([(b"content-length", b"1")], [b"x"], read_all_then_respond)
+        self.assertNotIn(b"connection", response)
+
+    def test_no_close_without_a_body(self) -> None:
+        for headers in ([], [(b"content-length", b"0")]):
+            with self.subTest(headers=headers):
+                response = self.run_raw(headers, [], respond_without_reading)
+                self.assertNotIn(b"connection", response)
+
+    def test_unauthenticated_report_on_the_real_app_gets_close(self) -> None:
+        result = self.run_post(
+            "/api/generated-reports", [b"x"], "application/pdf", declared=50_000_000, query=REPORT_QUERY_FOR_TESTS,
+            never_end=True,
+        )
+        self.assertEqual(result.status, 401)
+        self.assertEqual(result.headers[b"connection"], b"close")
+
+
+class DockerfileTests(unittest.TestCase):
+    def test_dockerfiles_do_not_set_uvicorn_concurrency_or_keepalive_flags(self) -> None:
+        for name in ("Dockerfile.api", "Dockerfile.render"):
+            with self.subTest(dockerfile=name):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertNotIn("--limit-concurrency", text)
+                self.assertNotIn("--timeout-keep-alive", text)
+                self.assertIn("uvicorn api.main:app", text.replace('", "', " ").replace('"', ""))
+
+
+class ReportPersistenceReraiseTests(BodyLimitTestCase):
+    def test_middleware_error_is_reraised_without_error_log(self) -> None:
+        injected = api_main._RequestBodyLimitError(408, "plazo")
+        user = {"username": "u", "role": "r"}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with patch.object(database, "REPORTS_PATH", Path(tmp.name)), \
+                patch.object(api_main, "_stream_body_to_file", side_effect=injected), \
+                self.assertLogs(api_main.logger, level="DEBUG") as logs:
+            api_main.logger.debug("centinela")  # assertLogs exige al menos un registro
+            with self.assertRaises(api_main._RequestBodyLimitError):
+                asyncio.run(api_main._store_generated_report(None, "n", "t", "p", [], ".pdf", user))
+        self.assertFalse([r for r in logs.records if r.levelno >= logging.ERROR])
+        self.assertEqual(list(Path(tmp.name).iterdir()), [])  # sin .part huérfano
+
+    def test_other_errors_are_still_logged_and_become_503(self) -> None:
+        from fastapi import HTTPException
+        user = {"username": "u", "role": "r"}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with patch.object(database, "REPORTS_PATH", Path(tmp.name)), \
+                patch.object(api_main, "_stream_body_to_file", side_effect=RuntimeError("boom")), \
+                self.assertLogs(api_main.logger, level="ERROR"):
+            with self.assertRaises(HTTPException) as caught:
+                asyncio.run(api_main._store_generated_report(None, "n", "t", "p", [], ".pdf", user))
+        self.assertEqual(caught.exception.status_code, 503)
 
 
 if __name__ == "__main__":

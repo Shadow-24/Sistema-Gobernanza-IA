@@ -89,15 +89,21 @@ def _format_size_limit(max_bytes: int) -> str:
 MAX_REPORT_BYTES = _env_positive_int("MAX_REPORT_BYTES", 50 * 1024 * 1024, max_value=500 * 1024 * 1024)
 REPORT_UPLOAD_TIMEOUT_SECONDS = _env_positive_int("REPORT_UPLOAD_TIMEOUT_SECONDS", 120, max_value=3600)
 
-# Límites globales del cuerpo de las peticiones /api/* con cuerpo (POST/PUT/PATCH). Se aplican ANTES
-# de autenticar y de que FastAPI/Starlette procese el multipart (que vuelca a disco las partes de más
-# de 1 MB sin límite propio). Los límites precisos de cada endpoint (413/408 de reportes, 10 MB por
-# evidencia) siguen vigentes: estos topes solo cortan lo desproporcionado.
+# Límites del cuerpo de las peticiones /api/* con cuerpo (POST/PUT/PATCH), por tipo de ruta. Se aplican
+# ANTES de autenticar y de que FastAPI/Starlette procese el multipart (que vuelca a disco las partes de
+# más de 1 MB sin límite propio) o parsee JSON. Los límites precisos de cada endpoint (413/408 de
+# reportes, 10 MB por evidencia) siguen vigentes: estos topes solo cortan lo desproporcionado.
 MULTIPART_OVERHEAD_BYTES = 2 * 1024 * 1024  # delimitadores, cabeceras de parte y campo de texto (<= 1 MB)
 _requested_request_body_bytes = _env_positive_int("MAX_REQUEST_BODY_BYTES", 60 * 1024 * 1024, max_value=1024 * 1024 * 1024)
-# Nunca por debajo de MAX_REPORT_BYTES: si no, el 413 genérico taparía el mensaje preciso de reportes
-# y un reporte válido sería rechazado.
-MAX_REQUEST_BODY_BYTES = max(_requested_request_body_bytes, MAX_REPORT_BYTES)
+# Cuerpo crudo (solo RAW_BODY_PATHS). Estrictamente por encima de MAX_REPORT_BYTES: si no, el 413
+# genérico taparía el mensaje preciso de reportes y un reporte válido sería rechazado.
+MAX_REQUEST_BODY_BYTES = max(_requested_request_body_bytes, MAX_REPORT_BYTES + MULTIPART_OVERHEAD_BYTES)
+# Cualquier otra ruta es JSON de modelos Pydantic pequeños (FastAPI lo bufferiza y parsea antes de
+# autenticar, con una amplificación de memoria de decenas de veces), por eso el tope es bajo.
+MAX_JSON_BODY_BYTES = _env_positive_int("MAX_JSON_BODY_BYTES", 1024 * 1024, max_value=16 * 1024 * 1024)
+JSON_BODY_TIMEOUT_SECONDS = _env_positive_int("JSON_BODY_TIMEOUT_SECONDS", 30, max_value=600)
+# Único endpoint que lee un cuerpo crudo (`request.stream()`); el resto son JSON o formularios.
+RAW_BODY_PATHS = frozenset({"/api/generated-reports"})
 # Formularios (multipart/urlencoded) de un solo archivo: MAX_AI_EVIDENCE_BYTES (10 MB) + sobrecarga.
 MAX_FORM_BODY_BYTES = min(
     _env_positive_int("MAX_FORM_BODY_BYTES", MAX_AI_EVIDENCE_BYTES + MULTIPART_OVERHEAD_BYTES, max_value=1024 * 1024 * 1024),
@@ -115,7 +121,7 @@ _requested_body_timeout = _env_positive_int("REQUEST_BODY_TIMEOUT_SECONDS", 150,
 REQUEST_BODY_TIMEOUT_SECONDS = max(_requested_body_timeout, REPORT_UPLOAD_TIMEOUT_SECONDS + 30)
 if MAX_REQUEST_BODY_BYTES != _requested_request_body_bytes:
     logger.warning(
-        "MAX_REQUEST_BODY_BYTES (%s) es menor que MAX_REPORT_BYTES; se usa %s.",
+        "MAX_REQUEST_BODY_BYTES (%s) debe superar MAX_REPORT_BYTES; se usa %s.",
         _requested_request_body_bytes, MAX_REQUEST_BODY_BYTES,
     )
 if REQUEST_BODY_TIMEOUT_SECONDS != _requested_body_timeout:
@@ -151,13 +157,18 @@ class RequestBodyLimitMiddleware:
         self.app = app
 
     @staticmethod
-    def _limit_for(scope: dict[str, Any], headers: dict[bytes, bytes]) -> int:
-        content_type = headers.get(b"content-type", b"").decode("latin-1").split(";", 1)[0].strip().lower()
+    def _limits_for(path: str, content_type: str) -> tuple[int, float]:
+        """Devuelve (tope de bytes, plazo en segundos) según el tipo de ruta y de contenido."""
+        content_type = content_type.split(";", 1)[0].strip().lower()
+        # Los formularios se comprueban primero: un multipart enviado a una ruta de cuerpo crudo
+        # sigue recibiendo el límite de formularios.
         if content_type in _FORM_CONTENT_TYPES:
-            if scope["path"] in MULTI_FILE_FORM_PATHS:
-                return MAX_MULTI_FILE_FORM_BODY_BYTES
-            return MAX_FORM_BODY_BYTES
-        return MAX_REQUEST_BODY_BYTES
+            if path in MULTI_FILE_FORM_PATHS:
+                return MAX_MULTI_FILE_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
+            return MAX_FORM_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
+        if path in RAW_BODY_PATHS:
+            return MAX_REQUEST_BODY_BYTES, REQUEST_BODY_TIMEOUT_SECONDS
+        return MAX_JSON_BODY_BYTES, JSON_BODY_TIMEOUT_SECONDS
 
     @staticmethod
     def _too_large(limit: int) -> _RequestBodyLimitError:
@@ -174,12 +185,23 @@ class RequestBodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = dict(scope["headers"])
-        limit = self._limit_for(scope, headers)
-        declared = headers.get(b"content-length", b"")
+        # Se leen como lista: `dict()` se quedaría con la última cabecera repetida y Starlette usa la
+        # primera, lo que permitiría presentar un tipo de contenido al middleware y otro a la app.
+        raw_headers = scope["headers"]
+        content_types = [value for name, value in raw_headers if name == b"content-type"]
+        lengths = [value for name, value in raw_headers if name == b"content-length"]
+        if len(content_types) > 1 or len(lengths) > 1:
+            await self._respond(send, _RequestBodyLimitError(
+                400, "La petición no puede repetir las cabeceras Content-Type o Content-Length.",
+            ))
+            return
+        limit, timeout = self._limits_for(scope["path"], content_types[0].decode("latin-1") if content_types else "")
+        declared = lengths[0] if lengths else b""
         if declared.isdigit() and int(declared) > limit:
             await self._respond(send, self._too_large(limit))
             return
+        transfer_encoding = b",".join(value.lower() for name, value in raw_headers if name == b"transfer-encoding")
+        declares_body = (declared.isdigit() and int(declared) > 0) or b"chunked" in transfer_encoding
 
         received = 0
         deadline: float | None = None
@@ -197,12 +219,12 @@ class RequestBodyLimitMiddleware:
                 raise failure
             now = anyio.current_time()
             if deadline is None:
-                deadline = now + REQUEST_BODY_TIMEOUT_SECONDS
+                deadline = now + timeout
             with anyio.move_on_after(max(deadline - now, 0)) as scope_timeout:
                 message = await receive()
             if scope_timeout.cancel_called:
                 failure = _RequestBodyLimitError(
-                    408, f"La lectura del cuerpo superó el tiempo máximo de {REQUEST_BODY_TIMEOUT_SECONDS} segundos.",
+                    408, f"La lectura del cuerpo superó el tiempo máximo de {timeout:g} segundos.",
                 )
                 raise failure
             if message["type"] == "http.request":
@@ -220,6 +242,13 @@ class RequestBodyLimitMiddleware:
                 return  # la respuesta del endpoint se descarta; responde el middleware
             if message["type"] == "http.response.start":
                 response_started = True
+                # Si la app responde sin haber leído todo el cuerpo declarado (p. ej. 401 antes de leerlo),
+                # el cliente podría seguir enviando bytes sin fin por la misma conexión: se cierra.
+                if declares_body and not body_complete:
+                    response_headers = list(message.get("headers", []))
+                    if not any(name.lower() == b"connection" and b"close" in value.lower() for name, value in response_headers):
+                        response_headers.append((b"connection", b"close"))
+                    message = {**message, "headers": response_headers}
             await send(message)
 
         try:
@@ -2937,7 +2966,8 @@ async def _store_generated_report(
             )
         stored = True
         return _public_report(row)
-    except HTTPException:
+    except (HTTPException, _RequestBodyLimitError):
+        # El error del middleware (413/408 del cuerpo) no es un fallo de persistencia: lo resuelve el middleware.
         raise
     except Exception as error:
         logger.exception("No se pudo persistir el reporte generado.")

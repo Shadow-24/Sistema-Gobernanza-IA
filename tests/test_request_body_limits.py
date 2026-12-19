@@ -120,7 +120,7 @@ class DeclaredLengthTests(BodyLimitTestCase):
         self.assertEqual(result.headers[b"connection"], b"close")
 
     def test_json_posts_use_the_global_limit(self) -> None:
-        self.limits(MAX_FORM_BODY_BYTES=10, MAX_REQUEST_BODY_BYTES=1000)
+        self.limits(MAX_FORM_BODY_BYTES=10, MAX_REQUEST_BODY_BYTES=1000, MAX_JSON_BODY_BYTES=1000)
         ok = self.run_post("/api/auth/login", [b"{}"], "application/json", declared=2)
         self.assertNotEqual(ok.status, 413)
         big = self.run_post("/api/auth/login", [b"x"], "application/json", declared=2000)
@@ -133,18 +133,21 @@ class DeclaredLengthTests(BodyLimitTestCase):
         )
         self.assertLess(api_main.MAX_FORM_BODY_BYTES, api_main.MAX_MULTI_FILE_FORM_BODY_BYTES)
         self.assertLessEqual(api_main.MAX_MULTI_FILE_FORM_BODY_BYTES, api_main.MAX_REQUEST_BODY_BYTES)
-        multi = {b"content-type": MULTIPART.encode()}
-        scope = {"path": "/api/ai-governance/risks"}
-        self.assertEqual(api_main.RequestBodyLimitMiddleware._limit_for(scope, multi), api_main.MAX_MULTI_FILE_FORM_BODY_BYTES)
-        scope = {"path": "/api/audits/a1/documents"}
-        self.assertEqual(api_main.RequestBodyLimitMiddleware._limit_for(scope, multi), api_main.MAX_FORM_BODY_BYTES)
+        limits_for = api_main.RequestBodyLimitMiddleware._limits_for
+        self.assertEqual(limits_for("/api/ai-governance/risks", MULTIPART)[0], api_main.MAX_MULTI_FILE_FORM_BODY_BYTES)
+        self.assertEqual(limits_for("/api/audits/a1/documents", MULTIPART)[0], api_main.MAX_FORM_BODY_BYTES)
         # Un cuerpo de 5 x 10 MB declarado en el endpoint multiarchivo no se corta en el middleware.
         declared = api_main.MAX_AI_RISK_EVIDENCE_FILES * api_main.MAX_AI_EVIDENCE_BYTES
         result = self.run_post("/api/ai-governance/risks", [b"x"], MULTIPART, declared=declared)
         self.assertNotEqual(result.status, 413)
 
     def test_defaults_keep_the_ordering_the_report_endpoint_relies_on(self) -> None:
-        self.assertGreaterEqual(api_main.MAX_REQUEST_BODY_BYTES, api_main.MAX_REPORT_BYTES)
+        self.assertGreater(api_main.MAX_REQUEST_BODY_BYTES, api_main.MAX_REPORT_BYTES)
+        self.assertGreaterEqual(
+            api_main.MAX_REQUEST_BODY_BYTES, api_main.MAX_REPORT_BYTES + api_main.MULTIPART_OVERHEAD_BYTES,
+        )
+        self.assertEqual(api_main.MAX_JSON_BODY_BYTES, 1024 * 1024)
+        self.assertEqual(api_main.JSON_BODY_TIMEOUT_SECONDS, 30)
         self.assertGreater(api_main.REQUEST_BODY_TIMEOUT_SECONDS, api_main.REPORT_UPLOAD_TIMEOUT_SECONDS)
 
 
@@ -170,7 +173,7 @@ class StreamedBodyTests(BodyLimitTestCase):
         self.db_mock.assert_not_called()
 
     def test_endpoint_that_swallows_the_error_still_yields_413(self) -> None:
-        self.limits(MAX_REQUEST_BODY_BYTES=100, MAX_FORM_BODY_BYTES=100)
+        self.limits(MAX_REQUEST_BODY_BYTES=100, MAX_JSON_BODY_BYTES=100, MAX_FORM_BODY_BYTES=100)
 
         async def swallowing_endpoint(scope, receive, send):
             try:
@@ -248,7 +251,7 @@ class PassThroughTests(BodyLimitTestCase):
         self.assertEqual(json.loads(result.body)["detail"], "Autenticación requerida.")
 
     def test_get_and_non_api_paths_are_untouched(self) -> None:
-        self.limits(MAX_REQUEST_BODY_BYTES=10, MAX_FORM_BODY_BYTES=10)
+        self.limits(MAX_REQUEST_BODY_BYTES=10, MAX_JSON_BODY_BYTES=10, MAX_FORM_BODY_BYTES=10)
         from fastapi.testclient import TestClient
         client = TestClient(api_main.app)
         self.assertEqual(client.get("/api/generated-reports", headers={"content-length": "999999"}).status_code, 401)
@@ -262,7 +265,7 @@ class PassThroughTests(BodyLimitTestCase):
 class ReportUploadTests(BodyLimitTestCase):
     def setUp(self) -> None:
         super().setUp()
-        self.limits(MAX_REPORT_BYTES=100, MAX_REQUEST_BODY_BYTES=1000, MAX_FORM_BODY_BYTES=50)
+        self.limits(MAX_REPORT_BYTES=100, MAX_REQUEST_BODY_BYTES=1000, MAX_JSON_BODY_BYTES=1000, MAX_FORM_BODY_BYTES=50)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         patcher = patch.object(database, "REPORTS_PATH", Path(tmp.name))

@@ -22,7 +22,4 @@ USER appuser
 
 EXPOSE 8000
 
-# --limit-concurrency 100: por encima de 100 conexiones/tareas simultáneas uvicorn responde 503 en lugar de
-# acumular más (las comprobaciones de salud también cuentan). --timeout-keep-alive 5: cierra pronto las
-# conexiones persistentes inactivas. Los límites y plazos del cuerpo los aplica la API.
-CMD ["python", "-m", "uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*", "--limit-concurrency", "100", "--timeout-keep-alive", "5"]
+CMD ["python", "-m", "uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
